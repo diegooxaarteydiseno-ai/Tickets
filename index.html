@@ -157,7 +157,7 @@ async function saveRoom(room){
   $('room-big').innerHTML='<small>Habitación</small>'+room;status('Guardando en la carpeta '+room+'…');
   const bw=pendingWarp;
   const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.95));
-  await saveToDrive(blob,room);
+  await saveToDrive(blob,room);flash();if(navigator.vibrate)navigator.vibrate(120);
   savedCount++;$('saved').textContent='Guardados en esta sesión: '+savedCount;
   status('✓ Guardado en Drive, en Tickets/'+room+'/ Retira el ticket y pasa el siguiente.','ok');
   cooldownUntil=Date.now()+2500;pendingWarp=null;lastQuad=null;stableFrames=0;
@@ -189,6 +189,24 @@ function orderPts(pts){
   const s=pts.map(p=>p.x+p.y),d=pts.map(p=>p.y-p.x);
   return [pts[s.indexOf(Math.min(...s))],pts[d.indexOf(Math.min(...d))],pts[s.indexOf(Math.max(...s))],pts[d.indexOf(Math.max(...d))]];
 }
+function validQuad(q,frame,small){
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const w=Math.max(dist(q[1],q[0]),dist(q[2],q[3])),h=Math.max(dist(q[3],q[0]),dist(q[2],q[1]));
+  if(h/w<1.3||h/w>2.6) return false;
+  const area=w*h/(frame.width*frame.height);
+  if(area<0.18||area>0.92) return false;
+  // Rechazar si hay dedos/mano dentro del recuadro (piel: tono cálido saturado)
+  const ctx=small.getContext('2d'),img=ctx.getImageData(0,0,small.width,small.height).data;
+  const sx=small.width/frame.width,sy=small.height/frame.height;
+  const inside=(x,y)=>{let c=false;for(let i=0,j=3;i<4;j=i++){const xi=q[i].x*sx,yi=q[i].y*sy,xj=q[j].x*sx,yj=q[j].y*sy;if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))c=!c;}return c;};
+  let tot=0,skin=0;
+  for(let y=0;y<small.height;y+=4)for(let x=0;x<small.width;x+=4){
+    if(!inside(x,y))continue;tot++;
+    const i=(y*small.width+x)*4,r=img[i],g=img[i+1],b=img[i+2];
+    if(r>95&&g>40&&b>20&&r>g&&r>b&&(r-b)>25&&(r-g)>12)skin++;
+  }
+  return tot>0&&(skin/tot)<0.06;
+}
 function detectQuad(frame){
   if(!window.__cvReady||typeof cv==='undefined'||!cv.Mat) return null;
   const scale=640/Math.max(frame.width,frame.height);
@@ -216,13 +234,13 @@ function detectQuad(frame){
       approx=new cv.Mat();cv.approxPolyDP(hull,approx,eps*peri,true);
       if(approx.rows===4){
         const pts=[];for(let i=0;i<4;i++)pts.push({x:approx.data32S[i*2]/scale,y:approx.data32S[i*2+1]/scale});
-        return orderPts(pts);
+        return validQuad(orderPts(pts),frame,small)?orderPts(pts):null;
       }
       approx.delete();approx=null;
     }
     const rect=cv.minAreaRect(best);
     const pts=cv.RotatedRect.points(rect).map(p=>({x:p.x/scale,y:p.y/scale}));
-    return orderPts(pts);
+    const oq=orderPts(pts);return validQuad(oq,frame,small)?oq:null;
   }catch(e){return null;}
   finally{[src,hsv,mask,kernel,contours,hier,hull,approx].forEach(m=>{try{m&&m.delete()}catch(e){}});}
 }
@@ -253,6 +271,10 @@ async function readRoom(warp){
   }
   const data=(await worker.recognize(zone)).data;
   const r2=findRoom(data.text||'');if(r2)reads.push(r2);
+  if(!reads.length){
+    const full=(await worker.recognize(warp)).data;
+    const r3=findRoom(full.text||'');if(r3)reads.push(r3);
+  }
   return reads;
 }
 async function scanLoop(){
@@ -261,7 +283,7 @@ async function scanLoop(){
     const frame=grabFrame();
     if(!frame){await sleep(300);continue;}
     const q=detectQuad(frame);
-    if(!q){lastQuad=null;stableFrames=0;status('Pasa el ticket completo frente a la cámara…');await sleep(200);continue;}
+    if(!q){lastQuad=null;stableFrames=0;status('Pasa el ticket completo frente a la cámara, sin dedos sobre el papel…');await sleep(200);continue;}
     if(lastQuad){
       const move=Math.max(...q.map((p,i)=>Math.hypot(p.x-lastQuad[i].x,p.y-lastQuad[i].y)));
       stableFrames=move<frame.width*0.02?stableFrames+1:0;
@@ -269,17 +291,17 @@ async function scanLoop(){
     lastQuad=q;
     if(stableFrames<1){await sleep(120);continue;}
     // Ticket completo y quieto: foto instantánea con parpadeo
-    busy=true;flash();if(navigator.vibrate)navigator.vibrate(120);
+    busy=true;
     try{
       pendingWarp=warpTicket(frame,q);
-      status('Foto tomada. Leyendo la habitación…');
+      status('Leyendo la habitación…');
       const reads=await readRoom(pendingWarp);
       const uniq=[...new Set(reads)];
       if(uniq.length===1){await saveRoom(uniq[0]);}
       else if(uniq.length>1){askChoice(...uniq.slice(0,3));}
       else{
         // Duda típica 5/6/8: segunda lectura de la zona ROOM ampliada
-        status('No se leyó «Room». Acerca el ticket completo otra vez.');
+        status('No se leyó «Room», no se guardó nada. Vuelve a pasar el ticket completo.');
         pendingWarp=null;lastQuad=null;stableFrames=0;cooldownUntil=Date.now()+1200;busy=false;
       }
     }catch(err){
