@@ -212,7 +212,7 @@ function findRoom(text){
 async function scanLoop(){
   while(scanning){
     if(busy || Date.now()<cooldownUntil){ await sleep(600); continue; }
-    const canvas=grabFrame();
+    const canvas=cropTicket(grabFrame()||document.createElement('canvas'));
     if(!canvas){ await sleep(600); continue; }
     try{
       const small=document.createElement('canvas');
@@ -224,7 +224,7 @@ async function scanLoop(){
       if(room){
         if(room===lastRoom) stableCount++; else {lastRoom=room;stableCount=1;}
         $('room-big').innerHTML='<small>Habitación</small>'+room;
-        if(stableCount>=2){
+        if(stableCount>=1){
           busy=true; flash(); if(navigator.vibrate)navigator.vibrate(120);
           status('Ticket de la habitación '+room+' detectado. Guardando…');
           const bw=deskew(adaptiveBW(cropTicket(grabFrame())));
