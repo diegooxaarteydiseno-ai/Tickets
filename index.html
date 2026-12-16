@@ -134,7 +134,7 @@ function toBlackWhite(canvas){
   const d=img.data;
   for(let i=0;i<d.length;i+=4){
     const g=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
-    const bw=Math.max(0,Math.min(255,(g-40)*1.6));
+    const bw=g>150?255:0;
     d[i]=d[i+1]=d[i+2]=bw;
   }
   ctx.putImageData(img,0,0);
@@ -143,6 +143,45 @@ function toBlackWhite(canvas){
 
 
 function flash(){const f=document.createElement('div');f.style.cssText='position:fixed;inset:0;background:#fff;opacity:.9;z-index:99;pointer-events:none;transition:opacity .35s';document.body.appendChild(f);requestAnimationFrame(()=>{f.style.opacity='0';setTimeout(()=>f.remove(),400);});}
+
+function cropTicket(canvas){
+  const w=200,h=Math.round(200*canvas.height/canvas.width);
+  const t=document.createElement('canvas');t.width=w;t.height=h;
+  const tc=t.getContext('2d');tc.drawImage(canvas,0,0,w,h);
+  const d=tc.getImageData(0,0,w,h).data;
+  const col=new Array(w).fill(0),row=new Array(h).fill(0);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const i=(y*w+x)*4,g=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
+    if(g>175){col[x]++;row[y]++;}
+  }
+  let x0=0,x1=w-1,y0=0,y1=h-1;
+  while(x0<w&&col[x0]<h*0.35)x0++;
+  while(x1>0&&col[x1]<h*0.35)x1--;
+  while(y0<h&&row[y0]<w*0.35)y0++;
+  while(y1>0&&row[y1]<w*0.35)y1--;
+  if(x1-x0<w*0.3||y1-y0<h*0.3) return canvas;
+  const sx=canvas.width/w,sy=canvas.height/h,m=8;
+  const cx=Math.max(0,(x0-m)*sx),cy=Math.max(0,(y0-m)*sy);
+  const cw=Math.min(canvas.width-cx,(x1-x0+2*m)*sx),ch=Math.min(canvas.height-cy,(y1-y0+2*m)*sy);
+  const out=document.createElement('canvas');out.width=cw;out.height=ch;
+  out.getContext('2d').drawImage(canvas,cx,cy,cw,ch,0,0,cw,ch);
+  return out;
+}
+function adaptiveBW(canvas){
+  const w=canvas.width,h=canvas.height,ctx=canvas.getContext('2d');
+  const img=ctx.getImageData(0,0,w,h),d=img.data,gray=new Float32Array(w*h);
+  for(let i=0;i<w*h;i++)gray[i]=0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2];
+  const S=Math.max(16,Math.round(w/24)),int=new Float64Array((w+1)*(h+1));
+  for(let y=0;y<h;y++){let rs=0;for(let x=0;x<w;x++){rs+=gray[y*w+x];int[(y+1)*(w+1)+x+1]=int[y*(w+1)+x+1]+rs;}}
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const x0=Math.max(0,x-S),x1=Math.min(w-1,x+S),y0=Math.max(0,y-S),y1=Math.min(h-1,y+S);
+    const sum=int[(y1+1)*(w+1)+x1+1]-int[y0*(w+1)+x1+1]-int[(y1+1)*(w+1)+x0]+int[y0*(w+1)+x0];
+    const mean=sum/((x1-x0+1)*(y1-y0+1));
+    const v=gray[y*w+x]>mean-18?255:0,i=(y*w+x)*4;
+    d[i]=d[i+1]=d[i+2]=v;
+  }
+  ctx.putImageData(img,0,0);return canvas;
+}
 function deskew(canvas){
   const w=200,h=Math.round(200*canvas.height/canvas.width);
   const t=document.createElement('canvas');t.width=w;t.height=h;
@@ -190,7 +229,7 @@ async function scanLoop(){
         if(stableCount>=1){
           busy=true; flash(); if(navigator.vibrate)navigator.vibrate(120);
           status('Ticket de la habitación '+room+' detectado. Guardando…');
-          const bw=deskew(toBlackWhite(grabFrame()));
+          const bw=deskew(adaptiveBW(cropTicket(grabFrame())));
           const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.9));
           await saveToDrive(blob,room);
           savedCount++;
