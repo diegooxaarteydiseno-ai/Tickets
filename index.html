@@ -202,8 +202,16 @@ function findRoom(text){
 
 let pendingWarp=null,lastQuad=null,stableFrames=0;
 function orderPts(pts){
-  const s=pts.map(p=>p.x+p.y),d=pts.map(p=>p.y-p.x);
-  return [pts[s.indexOf(Math.min(...s))],pts[d.indexOf(Math.min(...d))],pts[s.indexOf(Math.max(...s))],pts[d.indexOf(Math.max(...d))]];
+  const cx=pts.reduce((a,p)=>a+p.x,0)/4,cy=pts.reduce((a,p)=>a+p.y,0)/4;
+  const sorted=[...pts].sort((a,b)=>Math.atan2(a.y-cy,a.x-cx)-Math.atan2(b.y-cy,b.x-cx));
+  // sorted empieza en ángulo -PI.. : rotar para empezar en la esquina superior izquierda
+  let start=0,best=1e18;
+  sorted.forEach((p,i)=>{const v=p.x+p.y;if(v<best){best=v;start=i;}});
+  const q=[0,1,2,3].map(i=>sorted[(start+i)%4]);
+  // q debe ir TL,TR,BR,BL en sentido horario; si el lado largo queda horizontal, rotar
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  if(dist(q[1],q[0])>dist(q[3],q[0])) return [q[1],q[2],q[3],q[0]];
+  return q;
 }
 function validQuad(q,frame,small){
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
@@ -277,9 +285,16 @@ async function readRoom(warp){
   }
   const data=(await worker.recognize(zone)).data;
   const r2=findRoom(data.text||'');if(r2)reads.push(r2);
+  const zone2=document.createElement('canvas');zone2.width=zone.width;zone2.height=zone.height;
+  const zctx=zone2.getContext('2d');zctx.drawImage(zone,0,0);
+  const zim=zctx.getImageData(0,0,zone2.width,zone2.height),zd=zim.data;
+  for(let i=0;i<zd.length;i+=4){const v=zd[i]>150?255:0;zd[i]=zd[i+1]=zd[i+2]=v;}
+  zctx.putImageData(zim,0,0);
+  const data2=(await worker.recognize(zone2)).data;
+  const r3=findRoom(data2.text||'');if(r3)reads.push(r3);
   if(!reads.length){
     const full=(await worker.recognize(warp)).data;
-    const r3=findRoom(full.text||'');if(r3)reads.push(r3);
+    const r4=findRoom(full.text||'');if(r4)reads.push(r4);
   }
   return reads;
 }
@@ -303,7 +318,8 @@ async function scanLoop(){
       status('Leyendo la habitación…');
       const reads=await readRoom(pendingWarp);
       const uniq=[...new Set(reads)];
-      if(uniq.length===1){await saveRoom(uniq[0]);}
+      if(uniq.length===1&&reads.length>=2){await saveRoom(uniq[0]);}
+      else if(uniq.length===1){const r=uniq[0];const alts=[...new Set([r,...['4','5','6','8'].filter(d=>d!==r[0]).map(d=>d+r.slice(1))])].slice(0,3);askChoice(...alts);}
       else if(uniq.length>1){askChoice(...uniq.slice(0,3));}
       else{
         // Duda típica 5/6/8: segunda lectura de la zona ROOM ampliada
