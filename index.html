@@ -72,7 +72,7 @@
 <canvas id="canvas" class="hidden"></canvas>
 
 <script>
-const CLIENT_ID = '318132039352-75oc1g7v0ujagts4ork6uvmhfdv3q2.apps.googleusercontent.com';
+const CLIENT_ID = '318132039352-ov6p7s8gm0krmhohnuol1jcdbboe636n.apps.googleusercontent.com';
 const SCOPES = 'https://www.googleapis.com/auth/drive';
 let accessToken=null, tokenClient=null, stream=null, worker=null;
 let scanning=false, busy=false, lastRoom=null, stableCount=0, cooldownUntil=0, savedCount=0;
@@ -119,9 +119,13 @@ $('btn-stop').onclick=()=>{
 function grabFrame(){
   const v=$('video'), c=$('canvas');
   if(!v.videoWidth) return null;
-  c.width=v.videoWidth; c.height=v.videoHeight;
+  const targetRatio=3/4;
+  let sw=v.videoWidth, sh=v.videoHeight, sx=0, sy=0;
+  if(sw/sh>targetRatio){ sw=Math.round(sh*targetRatio); sx=Math.round((v.videoWidth-sw)/2); }
+  else { sh=Math.round(sw/targetRatio); sy=Math.round((v.videoHeight-sh)/2); }
+  c.width=sw; c.height=sh;
   const ctx=c.getContext('2d');
-  ctx.drawImage(v,0,0);
+  ctx.drawImage(v,sx,sy,sw,sh,0,0,sw,sh);
   return c;
 }
 function toBlackWhite(canvas){
