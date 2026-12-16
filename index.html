@@ -6,7 +6,7 @@
 <title>Tickets · Radisson Blu Resort Lanzarote</title>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-<script async src="https://docs.opencv.org/4.10.0/opencv.js" onload="window.__cvReady=true"></script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js" onload="initCV()"></script>
 <style>
   :root{--navy:#0e2240;--navy2:#16305c;--gold:#c9a45c;--gold2:#e6cf9a;--cream:#f7f3ea;--ink:#1c2433;--muted:#6b7385;--ok:#1e7d4f;--err:#b3261e}
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -25,8 +25,11 @@
   .btn-navy{background:var(--navy);color:#fff;font-weight:bold}
   .btn-ghost{background:transparent;color:var(--navy);border:1.5px solid #cfd4de;margin-top:10px}
   .hidden{display:none!important}
+  .row{display:flex;gap:10px}.row .btn{margin-top:10px;padding:13px;font-size:15px}
+  #last{display:flex;align-items:center;gap:14px;justify-content:center;margin:4px 0 6px;font-family:Helvetica,Arial,sans-serif;font-size:13px;color:var(--muted)}
+  #last img{height:120px;border:1px solid #cfd4de;border-radius:6px;background:#fff}
   .camwrap{position:relative;border-radius:16px;overflow:hidden;background:#000;border:2px solid var(--gold);margin-bottom:14px}
-  video{width:100%;display:block;aspect-ratio:16/10;object-fit:cover}
+  video{width:100%;display:block;aspect-ratio:16/10;object-fit:cover;max-height:66vh}
   .frame{position:absolute;inset:6% 22%;border:2px dashed rgba(230,207,154,.9);border-radius:14px;pointer-events:none}
   .frame span{position:absolute;left:50%;bottom:-30px;transform:translateX(-50%);background:rgba(14,34,64,.85);color:#fff;font-family:Helvetica,Arial,sans-serif;font-size:12.5px;padding:5px 12px;border-radius:20px;white-space:nowrap}
   #room-big{text-align:center;font-size:44px;color:var(--navy);letter-spacing:6px;min-height:54px}
@@ -43,7 +46,6 @@
     .body{padding:14px 20px}
     h1,.sub{display:none}
     .camwrap{max-width:760px;margin:0 auto 10px}
-    video{aspect-ratio:16/10}
     .frame{inset:3% 36%}
   }
 </style>
@@ -70,10 +72,12 @@
             <canvas id="overlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas><div class="frame"><span>Coloca el ticket dentro del marco</span></div>
           </div>
           <div id="room-big"><small>Habitación</small>—</div>
-          <button class="btn btn-ghost" id="btn-stop">Detener cámara</button>
+          <div id="last" class="hidden"><img id="last-img" alt=""><div id="last-info"></div></div>
+          <div class="row"><button class="btn btn-ghost" id="btn-switch">Cambiar cámara</button><button class="btn btn-ghost" id="btn-stop">Detener cámara</button></div>
         </div>
       </div>
 
+      <button class="btn btn-navy hidden" id="btn-reauth" style="margin-top:14px">Reconectar con Google</button>
       <div id="status"></div>
       <div id="saved"></div>
     </div>
@@ -85,33 +89,93 @@
 <script>
 const CLIENT_ID = '318132039352-ov6p7s8gm0krmhohnuol1jcdbboe636n.apps.googleusercontent.com';
 const SCOPES = 'https://www.googleapis.com/auth/drive';
-let accessToken=null, tokenClient=null, stream=null, worker=null;
-let scanning=false, busy=false, lastRoom=null, stableCount=0, cooldownUntil=0, savedCount=0;
 const $=id=>document.getElementById(id);
-function status(msg,cls){const s=$('status');s.textContent=msg||'';s.className=cls||'';}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let accessToken=null, tokenClient=null, stream=null, worker=null, digitWorker=null, ocrReady=null;
+let scanning=false, loopRunning=false, busy=false, cooldownUntil=0, needLeave=false, noQuadCount=0, lastQuad=null, stableFrames=0;
+let savedCount=0, unreadCount=0, lastFlip=false, curMode=null, lastObjUrl=null;
+let facing='user'; try{facing=localStorage.getItem('facing')||'user';}catch(e){}
+const queue=[];
+let uploading=false;
 
+function status(msg,cls){const s=$('status');s.textContent=msg||'';s.className=cls||'';}
+function counters(){
+  let t='Guardados: '+savedCount;
+  if(unreadCount) t+=' · Sin leer: '+unreadCount;
+  if(queue.length) t+=' · Subiendo: '+queue.length;
+  $('saved').textContent=t;
+}
+
+/* ---------- Sonidos ---------- */
+let audioCtx=null;
+function unlockAudio(){try{audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();if(audioCtx.state==='suspended')audioCtx.resume();}catch(e){}}
+function beep(freq,dur,vol,delay){
+  try{
+    if(!audioCtx)return;
+    const t=audioCtx.currentTime+(delay||0),o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.frequency.value=freq;g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+    o.connect(g);g.connect(audioCtx.destination);o.start(t);o.stop(t+dur+0.02);
+  }catch(e){}
+}
+const tick=()=>beep(1800,.09,.25);
+const okSound=()=>{beep(880,.07,.12);beep(1320,.1,.12,.08);};
+const errSound=()=>beep(220,.4,.3);
+function flash(){const f=document.createElement('div');f.style.cssText='position:fixed;inset:0;background:#fff;opacity:1;z-index:200;pointer-events:none;transition:opacity .3s';document.body.appendChild(f);requestAnimationFrame(()=>{f.style.opacity='0';setTimeout(()=>f.remove(),350);});}
+
+/* ---------- OCR (se carga ya en segundo plano) ---------- */
+function initOCR(){
+  if(ocrReady) return ocrReady;
+  ocrReady=(async()=>{
+    const [w1,w2]=await Promise.all([Tesseract.createWorker('eng'),Tesseract.createWorker('eng')]);
+    await w2.setParameters({tessedit_char_whitelist:'0123456789',tessedit_pageseg_mode:'7'});
+    worker=w1;digitWorker=w2;
+  })();
+  ocrReady.catch(()=>{ocrReady=null;});
+  return ocrReady;
+}
+async function setMode(m){ if(curMode!==m){await worker.setParameters({tessedit_pageseg_mode:m});curMode=m;} }
+
+/* ---------- Sesión Google ---------- */
 window.addEventListener('load',()=>{
+  initOCR().catch(()=>{});
   tokenClient=google.accounts.oauth2.initTokenClient({
     client_id:CLIENT_ID, scope:SCOPES,
     callback:resp=>{
       if(resp.error){status('No se pudo iniciar sesión. Inténtalo de nuevo.','err');return;}
       accessToken=resp.access_token;
+      $('btn-reauth').classList.add('hidden');
       $('step-login').classList.add('hidden');
       $('step-cam').classList.remove('hidden');
-      status('Sesión iniciada. Pulsa «Habilitar cámara».','ok');
+      if(queue.length){status('Sesión renovada. Subiendo lo pendiente…','ok');pump();}
+      else status('Sesión iniciada. Pulsa «Habilitar cámara».','ok');
     }
   });
 });
-$('btn-login').onclick=()=>{status('Abriendo Google…');tokenClient.requestAccessToken({prompt:'select_account'});};
+$('btn-login').onclick=()=>{unlockAudio();status('Abriendo Google…');tokenClient.requestAccessToken({prompt:'select_account'});};
+$('btn-reauth').onclick=()=>{tokenClient.requestAccessToken({prompt:''});};
 
+/* ---------- Cámara ---------- */
+async function startCamera(){
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  const v=$('video');
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}},audio:false});
+  v.srcObject=stream;
+  await new Promise(res=>{if(v.readyState>=1)res();else v.onloadedmetadata=()=>res();});
+  try{await v.play();}catch(e){}
+  if(v.videoWidth) v.style.aspectRatio=v.videoWidth+'/'+v.videoHeight;
+  try{
+    const tr=stream.getVideoTracks()[0],caps=tr.getCapabilities?tr.getCapabilities():{};
+    if(caps.focusMode&&caps.focusMode.includes('continuous')) await tr.applyConstraints({advanced:[{focusMode:'continuous'}]});
+  }catch(e){}
+}
 $('btn-enable').onclick=async()=>{
+  unlockAudio();
   try{
     status('Encendiendo la cámara…');
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'user'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}},audio:false});
-    $('video').srcObject=stream;
+    await startCamera();
     $('btn-enable').classList.add('hidden');
     $('cam-zone').classList.remove('hidden');
-    if(!worker){ status('Preparando el lector de tickets…'); worker=await Tesseract.createWorker('eng'); await worker.setParameters({tessedit_pageseg_mode:'6'}); }
+    if(!worker){status('Preparando el lector de tickets…');await initOCR();}
     scanning=true;
     status('Cámara encendida. Pasa el primer ticket frente a la cámara.');
     scanLoop();
@@ -119,33 +183,34 @@ $('btn-enable').onclick=async()=>{
     status('No se pudo encender la cámara. Revisa el permiso de cámara del navegador.','err');
   }
 };
+$('btn-switch').onclick=async()=>{
+  facing=facing==='user'?'environment':'user';
+  try{localStorage.setItem('facing',facing);}catch(e){}
+  try{await startCamera();status('Cámara cambiada.');}catch(e){status('No se pudo cambiar de cámara.','err');}
+};
 $('btn-stop').onclick=()=>{
   scanning=false;
   if(stream) stream.getTracks().forEach(t=>t.stop());
+  drawQuad(null,null);
   $('cam-zone').classList.add('hidden');
   $('btn-enable').classList.remove('hidden');
   status('Cámara detenida.');
 };
 
+const frameCanvas=document.createElement('canvas');
 function grabFrame(){
   const v=$('video');
   if(!v.videoWidth) return null;
-  const c=document.createElement('canvas');
-  c.width=v.videoWidth; c.height=v.videoHeight;
-  c.getContext('2d').drawImage(v,0,0);
-  return c;
+  frameCanvas.width=v.videoWidth; frameCanvas.height=v.videoHeight;
+  frameCanvas.getContext('2d').drawImage(v,0,0);
+  return frameCanvas;
 }
-
-
-let audioCtx=null;
-function tick(){try{audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.frequency.value=1800;g.gain.setValueAtTime(0.25,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+0.09);o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+0.1);}catch(e){}}
 function drawQuad(q,frame){
   const ov=$('overlay');if(!ov)return;
   const wrap=ov.parentElement.getBoundingClientRect();
-  ov.width=wrap.width;ov.height=wrap.height;
+  if(ov.width!==Math.round(wrap.width)||ov.height!==Math.round(wrap.height)){ov.width=wrap.width;ov.height=wrap.height;}
   const ctx=ov.getContext('2d');ctx.clearRect(0,0,ov.width,ov.height);
-  if(!q)return;
-  // video con object-fit:cover
+  if(!q||!frame)return;
   const scale=Math.max(wrap.width/frame.width,wrap.height/frame.height);
   const ox=(wrap.width-frame.width*scale)/2,oy=(wrap.height-frame.height*scale)/2;
   ctx.beginPath();
@@ -153,114 +218,95 @@ function drawQuad(q,frame){
   ctx.closePath();ctx.strokeStyle='#7CFC00';ctx.lineWidth=4;ctx.stroke();
   ctx.fillStyle='rgba(124,252,0,0.12)';ctx.fill();
 }
-function flash(){const f=document.createElement('div');f.style.cssText='position:fixed;inset:0;background:#fff;opacity:1;z-index:200;pointer-events:none;transition:opacity .35s';document.body.appendChild(f);requestAnimationFrame(()=>{f.style.opacity='0';setTimeout(()=>f.remove(),400);});}
 
-
-function toGrayContrast(canvas){
-  const ctx=canvas.getContext('2d'),img=ctx.getImageData(0,0,canvas.width,canvas.height),d=img.data;
-  const hist=new Array(256).fill(0);
-  for(let i=0;i<d.length;i+=4){const g=Math.round(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]);d[i]=g;hist[g]++;}
-  const total=canvas.width*canvas.height;let acc=0,lo=0,hi=255;
-  for(let g=0;g<256;g++){acc+=hist[g];if(acc>total*0.01){lo=g;break;}}
-  acc=0;for(let g=255;g>=0;g--){acc+=hist[g];if(acc>total*0.01){hi=g;break;}}
-  const range=Math.max(1,hi-lo);
-  for(let i=0;i<d.length;i+=4){const v=Math.max(0,Math.min(255,(d[i]-lo)*255/range));d[i]=d[i+1]=d[i+2]=v;}
-  ctx.putImageData(img,0,0);return canvas;
+/* ---------- Visión: detectar el ticket ---------- */
+function initCV(){
+  const c=window.cv;if(!c) return;
+  if(c.Mat){window.__cvReady=true;return;}
+  if(typeof c.then==='function'){c.then(m=>{window.cv=m;window.__cvReady=true;});}
+  else{const prev=c.onRuntimeInitialized;c.onRuntimeInitialized=()=>{if(prev)prev();window.__cvReady=true;};}
 }
-
-async function saveRoom(room){
-  busy=true;
-  $('room-big').innerHTML='<small>Habitación</small>'+room;status('Guardando en la carpeta '+room+'…');
-  const bw=pendingWarp;
-  const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.95));
-  await saveToDrive(blob,room);flash();if(navigator.vibrate)navigator.vibrate(120);
-  savedCount++;$('saved').textContent='Guardados en esta sesión: '+savedCount;
-  status('✓ Guardado en Drive, en Tickets/'+room+'/ Retira el ticket y pasa el siguiente.','ok');
-  cooldownUntil=Date.now()+2500;pendingWarp=null;lastQuad=null;stableFrames=0;
-  busy=false;
+const cvReady=()=>window.__cvReady&&typeof cv!=='undefined'&&cv.Mat;
+function otsuV(data){
+  const h=new Array(256).fill(0);let n=0;
+  for(let i=2;i<data.length;i+=9){h[data[i]]++;n++;}
+  let sum=0;for(let t=0;t<256;t++)sum+=t*h[t];
+  let sB=0,wB=0,max=0,thr=150;
+  for(let t=0;t<256;t++){
+    wB+=h[t];if(!wB)continue;const wF=n-wB;if(!wF)break;
+    sB+=t*h[t];const mB=sB/wB,mF=(sum-sB)/wF,v=wB*wF*(mB-mF)*(mB-mF);
+    if(v>max){max=v;thr=t;}
+  }
+  return thr;
 }
-function askChoice(...opts){
-  busy=true;
-  const box=document.createElement('div');
-  box.style.cssText='position:fixed;inset:0;background:rgba(10,25,47,.88);z-index:100;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px';
-  box.innerHTML='<div style="color:#fff;font-size:22px;text-align:center">¿Qué habitación es?</div>';
-  opts.forEach(r=>{
-    const btn=document.createElement('button');
-    btn.textContent=r;
-    btn.style.cssText='width:80%;max-width:340px;padding:26px;font-size:44px;font-weight:700;border-radius:14px;border:3px solid #c9a227;background:#fff;color:#0a192f';
-    btn.onclick=async()=>{box.remove();await saveRoom(r);};
-    box.appendChild(btn);
-  });
-  document.body.appendChild(box);
-}
-function findRoom(text){
-  const t=text.replace(/[Oo]/g,'0').replace(/[^A-Za-z0-9]/g,' ');
-  const m=t.match(/r\s*0\s*0\s*m\D{0,12}?(\d[\d ]{2,6}\d)/i)||t.match(/habitaci\w*\D{0,12}?(\d[\d ]{2,6}\d)/i);
-  if(!m) return null;
-  const digits=m[1].replace(/\D/g,'');
-  if(digits.length<3||digits.length>4) return null;
-  return String(parseInt(digits,10));
-}
-
-
-let pendingWarp=null,lastQuad=null,stableFrames=0;
 function orderPts(pts){
   const cx=pts.reduce((a,p)=>a+p.x,0)/4,cy=pts.reduce((a,p)=>a+p.y,0)/4;
   const sorted=[...pts].sort((a,b)=>Math.atan2(a.y-cy,a.x-cx)-Math.atan2(b.y-cy,b.x-cx));
-  // sorted empieza en ángulo -PI.. : rotar para empezar en la esquina superior izquierda
   let start=0,best=1e18;
   sorted.forEach((p,i)=>{const v=p.x+p.y;if(v<best){best=v;start=i;}});
   const q=[0,1,2,3].map(i=>sorted[(start+i)%4]);
-  // q debe ir TL,TR,BR,BL en sentido horario; si el lado largo queda horizontal, rotar
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   if(dist(q[1],q[0])>dist(q[3],q[0])) return [q[1],q[2],q[3],q[0]];
   return q;
 }
-function validQuad(q,frame,small){
+function insetQuad(q,f){
+  const cx=q.reduce((a,p)=>a+p.x,0)/4,cy=q.reduce((a,p)=>a+p.y,0)/4;
+  return q.map(p=>({x:cx+(p.x-cx)*f,y:cy+(p.y-cy)*f}));
+}
+function validQuad(q,frame){
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   const w=Math.max(dist(q[1],q[0]),dist(q[2],q[3])),h=Math.max(dist(q[3],q[0]),dist(q[2],q[1]));
-  if(h/w<1.15||h/w>2.8) return false;
+  if(h/w<1.15||h/w>4.5) return false;
   const area=w*h/(frame.width*frame.height);
-  if(area<0.12||area>0.95) return false;
-  return true;
+  return area>=0.08&&area<=0.95;
 }
+// Inclinación del lado largo respecto a la vertical, en grados
+function quadTilt(q){
+  const dx=(q[0].x-q[3].x)+(q[1].x-q[2].x),dy=(q[0].y-q[3].y)+(q[1].y-q[2].y);
+  let a=Math.abs(Math.atan2(dx,dy)*180/Math.PI);
+  return Math.min(a,180-a);
+}
+const smallCanvas=document.createElement('canvas');
 function detectQuad(frame){
-  if(!window.__cvReady||typeof cv==='undefined'||!cv.Mat) return null;
+  if(!cvReady()) return null;
   const scale=640/Math.max(frame.width,frame.height);
-  const small=document.createElement('canvas');
-  small.width=Math.round(frame.width*scale);small.height=Math.round(frame.height*scale);
-  small.getContext('2d').drawImage(frame,0,0,small.width,small.height);
-  let src,hsv,mask,kernel,contours,hier,hull,approx;
+  smallCanvas.width=Math.round(frame.width*scale);smallCanvas.height=Math.round(frame.height*scale);
+  smallCanvas.getContext('2d').drawImage(frame,0,0,smallCanvas.width,smallCanvas.height);
+  let src,hsv,mask,kernel,contours,hier,hull,approx,lo,hi;
   try{
-    src=cv.imread(small);
+    src=cv.imread(smallCanvas);
     hsv=new cv.Mat();cv.cvtColor(src,hsv,cv.COLOR_RGBA2RGB);cv.cvtColor(hsv,hsv,cv.COLOR_RGB2HSV);
+    // Umbral de blanco adaptado a la luz de la sala
+    const thr=Math.max(120,Math.min(185,otsuV(hsv.data)));
     mask=new cv.Mat();
-    const lo=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[0,0,170,0]);
-    const hi=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[180,60,255,255]);
-    cv.inRange(hsv,lo,hi,mask);lo.delete();hi.delete();
+    lo=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[0,0,thr,0]);
+    hi=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[180,80,255,255]);
+    cv.inRange(hsv,lo,hi,mask);
     kernel=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(9,9));
     cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel);
     contours=new cv.MatVector();hier=new cv.Mat();
     cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
     let best=null,bestArea=0;
     for(let i=0;i<contours.size();i++){const a=cv.contourArea(contours.get(i));if(a>bestArea){bestArea=a;best=contours.get(i);}}
-    if(!best||bestArea<0.15*small.width*small.height) return null;
+    if(!best||bestArea<0.10*smallCanvas.width*smallCanvas.height) return null;
+    // El casco convexo rellena los huecos que dejan los dedos sobre el papel
     hull=new cv.Mat();cv.convexHull(best,hull);
     const peri=cv.arcLength(hull,true);
+    let pts=null;
     for(const eps of [0.01,0.015,0.02,0.025,0.03,0.04,0.05]){
       approx=new cv.Mat();cv.approxPolyDP(hull,approx,eps*peri,true);
-      if(approx.rows===4){
-        const pts=[];for(let i=0;i<4;i++)pts.push({x:approx.data32S[i*2]/scale,y:approx.data32S[i*2+1]/scale});
-        return validQuad(orderPts(pts),frame,small)?orderPts(pts):null;
-      }
+      if(approx.rows===4){pts=[];for(let i=0;i<4;i++)pts.push({x:approx.data32S[i*2]/scale,y:approx.data32S[i*2+1]/scale});break;}
       approx.delete();approx=null;
     }
-    const rect=cv.minAreaRect(best);
-    const pts=cv.RotatedRect.points(rect).map(p=>({x:p.x/scale,y:p.y/scale}));
-    const oq=orderPts(pts);return validQuad(oq,frame,small)?oq:null;
+    if(!pts){const rect=cv.minAreaRect(best);pts=cv.RotatedRect.points(rect).map(p=>({x:p.x/scale,y:p.y/scale}));}
+    const oq=orderPts(pts);
+    if(!validQuad(oq,frame)) return null;
+    return insetQuad(oq,0.985); // pequeño margen para que no entre fondo
   }catch(e){return null;}
-  finally{[src,hsv,mask,kernel,contours,hier,hull,approx].forEach(m=>{try{m&&m.delete()}catch(e){}});}
+  finally{[src,hsv,mask,kernel,contours,hier,hull,approx,lo,hi].forEach(m=>{try{m&&m.delete()}catch(e){}});}
 }
+
+/* ---------- Visión: enderezar, limpiar, blanco y negro ---------- */
 function warpTicket(frame,q){
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   const W=1080;
@@ -274,102 +320,342 @@ function warpTicket(frame,q){
   const out=document.createElement('canvas');out.width=W;out.height=H;
   cv.imshow(out,dst);
   [src,srcTri,dstTri,M,dst].forEach(m=>m.delete());
-  return toGrayContrast(out);
+  return out;
 }
-async function readRoom(warp){
-  // ROOM está en la mitad inferior del ticket: OCR solo de esa zona, rápido
-  const zone=document.createElement('canvas');
-  const y0=Math.round(warp.height*0.55);
-  zone.width=warp.width;zone.height=warp.height-y0;
-  zone.getContext('2d').drawImage(warp,0,y0,warp.width,zone.height,0,0,zone.width,zone.height);
-  const reads=[];
-  if('TextDetector' in window){
-    try{const blocks=await new TextDetector().detect(zone);const r=findRoom(blocks.map(b=>b.rawValue).join(' '));if(r)reads.push(r);}catch(e){}
-  }
-  const data=(await worker.recognize(zone)).data;
-  const r2=findRoom(data.text||'');if(r2)reads.push(r2);
-  const zone2=document.createElement('canvas');zone2.width=zone.width;zone2.height=zone.height;
-  const zctx=zone2.getContext('2d');zctx.drawImage(zone,0,0);
-  const zim=zctx.getImageData(0,0,zone2.width,zone2.height),zd=zim.data;
-  for(let i=0;i<zd.length;i+=4){const v=zd[i]>150?255:0;zd[i]=zd[i+1]=zd[i+2]=v;}
-  zctx.putImageData(zim,0,0);
-  const data2=(await worker.recognize(zone2)).data;
-  const r3=findRoom(data2.text||'');if(r3)reads.push(r3);
-  if(!reads.length){
-    const full=(await worker.recognize(warp)).data;
-    const r4=findRoom(full.text||'');if(r4)reads.push(r4);
-  }
-  return reads;
+// Corrige la inclinación restante del texto (±8°)
+function deskew(canvas){
+  const sw=240,sh=Math.round(canvas.height*sw/canvas.width);
+  const c=document.createElement('canvas');c.width=sw;c.height=sh;
+  const x=c.getContext('2d');x.drawImage(canvas,0,0,sw,sh);
+  const d=x.getImageData(0,0,sw,sh).data;
+  const lum=new Uint8Array(sw*sh);let sum=0;
+  for(let i=0,j=0;i<d.length;i+=4,j++){const v=(d[i]*0.299+d[i+1]*0.587+d[i+2]*0.114)|0;lum[j]=v;sum+=v;}
+  const thr=sum/lum.length*0.62,mx=Math.round(sw*0.06),my=Math.round(sh*0.02),pts=[];
+  for(let yy=my;yy<sh-my;yy++)for(let xx=mx;xx<sw-mx;xx++)if(lum[yy*sw+xx]<thr)pts.push(xx-sw/2,yy-sh/2);
+  if(pts.length<400) return canvas;
+  const score=a=>{
+    const s=Math.sin(a),co=Math.cos(a),bins=new Float32Array(sh*3),off=sh*1.5;
+    for(let i=0;i<pts.length;i+=2){bins[(pts[i]*s+pts[i+1]*co+off)|0]++;}
+    let sc=0;for(let i=0;i<bins.length;i++)sc+=bins[i]*bins[i];return sc;
+  };
+  const base=score(0);let best=0,bs=base;
+  for(let deg=-8;deg<=8;deg+=0.5){const a=deg*Math.PI/180,s=score(a);if(s>bs){bs=s;best=a;}}
+  if(Math.abs(best)<0.4*Math.PI/180||bs<base*1.03) return canvas;
+  const out=document.createElement('canvas');out.width=canvas.width;out.height=canvas.height;
+  const o=out.getContext('2d');o.fillStyle='#fff';o.fillRect(0,0,out.width,out.height);
+  o.translate(out.width/2,out.height/2);o.rotate(best);o.drawImage(canvas,-canvas.width/2,-canvas.height/2);
+  return out;
 }
-async function scanLoop(){
-  while(scanning){
-    if(busy||Date.now()<cooldownUntil){await sleep(300);continue;}
-    const frame=grabFrame();
-    if(!frame){await sleep(300);continue;}
-    const q=detectQuad(frame);drawQuad(q,frame);
-    if(!q){lastQuad=null;stableFrames=0;status('Pasa el ticket completo frente a la cámara, sin dedos sobre el papel…');await sleep(200);continue;}
-    if(lastQuad){
-      const move=Math.max(...q.map((p,i)=>Math.hypot(p.x-lastQuad[i].x,p.y-lastQuad[i].y)));
-      stableFrames=move<frame.width*0.02?stableFrames+1:0;
+// Quita dedos (y restos de fondo) que tocan el borde del ticket: se rellenan con el blanco del papel
+function removeFingers(canvas){
+  if(!cvReady()) return canvas;
+  let src,rgb,ycc,hsv,m1,m2,m,kernel,kd,contours,hier,rm,lo,hi,lo2,hi2;
+  try{
+    src=cv.imread(canvas);
+    rgb=new cv.Mat();cv.cvtColor(src,rgb,cv.COLOR_RGBA2RGB);
+    ycc=new cv.Mat();cv.cvtColor(rgb,ycc,cv.COLOR_RGB2YCrCb);
+    hsv=new cv.Mat();cv.cvtColor(rgb,hsv,cv.COLOR_RGB2HSV);
+    // El papel con luz cálida también parece «piel»: se mide el color del papel y se busca lo MÁS rosado/saturado que él
+    const hd=hsv.data,yd=ycc.data,n=hd.length/3,vs=[],ss=[],cs=[];
+    for(let i=0;i<n;i+=29){vs.push(hd[i*3+2]);}
+    const vmed=vs.slice().sort((x,y)=>x-y)[vs.length>>1];
+    for(let i=0;i<n;i+=29){if(hd[i*3+2]>=vmed){ss.push(hd[i*3+1]);cs.push(yd[i*3+1]);}}
+    const med=a=>a.sort((x,y)=>x-y)[a.length>>1];
+    const sRef=med(ss),cRef=med(cs);
+    lo=new cv.Mat(ycc.rows,ycc.cols,ycc.type(),[0,Math.min(200,cRef+7),0,0]);hi=new cv.Mat(ycc.rows,ycc.cols,ycc.type(),[255,200,255,255]);
+    m1=new cv.Mat();cv.inRange(ycc,lo,hi,m1);
+    lo2=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[0,Math.min(250,sRef+28),50,0]);hi2=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[25,255,255,255]);
+    m2=new cv.Mat();cv.inRange(hsv,lo2,hi2,m2);
+    m=new cv.Mat();cv.bitwise_and(m1,m2,m);
+    const total=m.rows*m.cols;
+    if(cv.countNonZero(m)/total>0.3) return canvas; // demasiado: probablemente falsa alarma, no tocar nada
+    kernel=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(15,15));
+    cv.morphologyEx(m,m,cv.MORPH_CLOSE,kernel);
+    contours=new cv.MatVector();hier=new cv.Mat();
+    cv.findContours(m,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+    rm=cv.Mat.zeros(m.rows,m.cols,cv.CV_8UC1);
+    const mg=Math.round(m.cols*0.02);let any=false;
+    for(let i=0;i<contours.size();i++){
+      const c=contours.get(i);
+      if(cv.contourArea(c)<0.003*total) continue;
+      const r=cv.boundingRect(c);
+      const touches=r.x<=mg||r.y<=mg||r.x+r.width>=m.cols-mg||r.y+r.height>=m.rows-mg;
+      if(touches){cv.drawContours(rm,contours,i,new cv.Scalar(255),-1);any=true;}
     }
-    lastQuad=q;
-    if(stableFrames<1){await sleep(120);continue;}
-    // Ticket completo y quieto: foto instantánea con parpadeo
-    busy=true;tick();
-    try{
-      pendingWarp=warpTicket(frame,q);
-      status('Leyendo la habitación…');
-      const reads=await readRoom(pendingWarp);
-      const uniq=[...new Set(reads)];
-      if(uniq.length===1&&reads.length>=2){await saveRoom(uniq[0]);}
-      else if(uniq.length===1){const r=uniq[0];const alts=[...new Set([r,...['4','5','6','8'].filter(d=>d!==r[0]).map(d=>d+r.slice(1)),...['4','6'].filter(d=>d!==r[r.length-1]).map(d=>r.slice(0,-1)+d)])].slice(0,4);askChoice(...alts);}
-      else if(uniq.length>1){askChoice(...uniq.slice(0,3));}
-      else{
-        // Duda típica 5/6/8: segunda lectura de la zona ROOM ampliada
-        status('No se leyó «Room», no se guardó nada. Vuelve a pasar el ticket completo.');
-        pendingWarp=null;lastQuad=null;stableFrames=0;cooldownUntil=Date.now()+1200;busy=false;
+    if(!any) return canvas;
+    kd=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(15,15));
+    cv.dilate(rm,rm,kd);
+    src.setTo(new cv.Scalar(255,255,255,255),rm);
+    const out=document.createElement('canvas');out.width=canvas.width;out.height=canvas.height;
+    cv.imshow(out,src);
+    return out;
+  }catch(e){console.warn('removeFingers',e&&e.message||e);return canvas;}
+  finally{[src,rgb,ycc,hsv,m1,m2,m,kernel,kd,contours,hier,rm,lo,hi,lo2,hi2].forEach(x=>{try{x&&x.delete()}catch(e){}});}
+}
+function toGrayContrast(canvas){
+  const ctx=canvas.getContext('2d'),img=ctx.getImageData(0,0,canvas.width,canvas.height),d=img.data;
+  const hist=new Array(256).fill(0);
+  for(let i=0;i<d.length;i+=4){const g=Math.round(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]);d[i]=g;hist[g]++;}
+  const total=canvas.width*canvas.height;let acc=0,lo=0,hi=255;
+  for(let g=0;g<256;g++){acc+=hist[g];if(acc>total*0.01){lo=g;break;}}
+  acc=0;for(let g=255;g>=0;g--){acc+=hist[g];if(acc>total*0.45){hi=g;break;}}
+  const range=Math.max(1,hi-lo);
+  for(let i=0;i<d.length;i+=4){const v=Math.max(0,Math.min(255,(d[i]-lo)*255/range));d[i]=d[i+1]=d[i+2]=v;}
+  ctx.putImageData(img,0,0);return canvas;
+}
+function rotate180(c){
+  const o=document.createElement('canvas');o.width=c.width;o.height=c.height;
+  const x=o.getContext('2d');x.translate(o.width,o.height);x.rotate(Math.PI);x.drawImage(c,0,0);return o;
+}
+function prepareTicket(frame,q){
+  let w=warpTicket(frame,q);
+  w=deskew(w);
+  w=removeFingers(w);
+  return toGrayContrast(w);
+}
+
+/* ---------- Lectura de la habitación ---------- */
+const DIG={O:'0',Q:'0',D:'0',I:'1',L:'1','|':'1',S:'5',B:'8',Z:'2'};
+function cleanDigits(tok){
+  let s='',real=0;
+  for(const ch of tok.toUpperCase()){
+    if(/[0-9]/.test(ch)){s+=ch;real++;}
+    else if(DIG[ch]!==undefined) s+=DIG[ch];
+    else return null;
+  }
+  return real>=2?s:null;
+}
+function validRoom(digits){
+  if(!digits||digits.length<3||digits.length>4) return null;
+  const n=parseInt(digits,10);
+  return n>=100&&n<=9999?String(n):null;
+}
+function getWords(data){
+  if(data.words&&data.words.length) return data.words;
+  const out=[];
+  (data.blocks||[]).forEach(b=>(b.paragraphs||[]).forEach(p=>(p.lines||[]).forEach(l=>(l.words||[]).forEach(w=>out.push(w)))));
+  return out;
+}
+const ROOMRE=/^\W*R[O0Q]{2}M\W*$/i, MERGED=/^\W*R[O0Q]{2}M[\s:.\-]*([0-9OQILSBZ|]{3,4})\W*$/i;
+function parseRoom(data){
+  const words=getWords(data).filter(w=>w&&w.text&&w.bbox);
+  for(let i=0;i<words.length;i++){
+    const t=words[i].text.trim();
+    const mm=t.match(MERGED);
+    if(mm){
+      const dg=cleanDigits(mm[1]),room=validRoom(dg);
+      if(room){const b=words[i].bbox,cut=b.x0+(b.x1-b.x0)*0.42;return{room,bbox:{x0:cut,y0:b.y0,x1:b.x1,y1:b.y1}};}
+    }
+    if(ROOMRE.test(t)){
+      const hb=words[i].bbox,hh=hb.y1-hb.y0;
+      for(let j=i+1;j<=i+2&&j<words.length;j++){
+        const nb=words[j].bbox;
+        if(Math.abs((nb.y0+nb.y1)/2-(hb.y0+hb.y1)/2)>hh*1.2) continue;
+        const tok=words[j].text.replace(/[^0-9A-Za-z|]/g,'');
+        const dg=cleanDigits(tok),room=validRoom(dg);
+        if(room) return{room,bbox:nb};
       }
-    }catch(err){
-      busy=false;pendingWarp=null;
-      status(err.message||'Hubo un problema. Sigue pasando el ticket.','err');
-      await sleep(1500);
     }
-    await sleep(120);
   }
+  const T=(data.text||'').toUpperCase(),re=/R[O0Q]{2}M[^A-Z0-9|]{0,5}([0-9OQILSBZ|]{3,4})(?![0-9A-Z|])/g;
+  let m;
+  while((m=re.exec(T))){const room=validRoom(cleanDigits(m[1]));if(room) return{room,bbox:null};}
+  return null;
+}
+function makeZone(gray,frac){
+  const y0=Math.round(gray.height*(1-frac)),h=gray.height-y0,sc=Math.min(1,760/gray.width);
+  const z=document.createElement('canvas');z.width=Math.round(gray.width*sc);z.height=Math.round(h*sc);
+  const x=z.getContext('2d');x.imageSmoothingQuality='high';x.fillStyle='#fff';x.fillRect(0,0,z.width,z.height);
+  x.drawImage(gray,0,y0,gray.width,h,0,0,z.width,z.height);
+  return z;
+}
+async function readDigits(zone,bb){
+  const pad=Math.round((bb.y1-bb.y0)*0.35);
+  const x0=Math.max(0,Math.floor(bb.x0-pad)),y0=Math.max(0,Math.floor(bb.y0-pad));
+  const x1=Math.min(zone.width,Math.ceil(bb.x1+pad)),y1=Math.min(zone.height,Math.ceil(bb.y1+pad));
+  const h=y1-y0,w=x1-x0;if(h<8||w<8) return null;
+  const sc=Math.max(1,Math.min(4,110/h));
+  const c=document.createElement('canvas');c.width=Math.round(w*sc);c.height=Math.round(h*sc);
+  const x=c.getContext('2d');x.imageSmoothingQuality='high';x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+  x.drawImage(zone,x0,y0,w,h,0,0,c.width,c.height);
+  const {data}=await digitWorker.recognize(c);
+  let s=(data.text||'').replace(/\D/g,'');
+  if(s.length>4) s=s.slice(-4);
+  return validRoom(s);
+}
+// Devuelve {reads:[room...], verified, gray}. Prueba el ticket derecho y, si no, girado 180°.
+async function readRoom(gray,attempt){
+  const frac=attempt===0?0.45:0.75;
+  const order=lastFlip?[true,false]:[false,true];
+  for(const flip of order){
+    const g=flip?rotate180(gray):gray,zone=makeZone(g,frac);
+    await setMode(attempt===0?'11':'6');
+    const {data}=await worker.recognize(zone);
+    const hit=parseRoom(data);
+    if(hit){
+      lastFlip=flip;
+      const reads=[hit.room];let verified=false;
+      if(hit.bbox){
+        const d2=await readDigits(zone,hit.bbox);
+        if(d2){if(d2===hit.room)verified=true;else reads.push(d2);}
+      }
+      return{reads,verified,gray:g};
+    }
+  }
+  return{reads:[],verified:false,gray};
 }
 
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+/* ---------- Bucle principal ---------- */
+function stamp(){const n=new Date(),p=x=>String(x).padStart(2,'0');return n.getFullYear()+p(n.getMonth()+1)+p(n.getDate())+'-'+p(n.getHours())+p(n.getMinutes())+p(n.getSeconds());}
+async function enqueue(gray,folder,name,room){
+  const blob=await new Promise(r=>gray.toBlob(r,'image/jpeg',0.92));
+  queue.push({blob,folder,name,room,tries:0});
+  if(lastObjUrl) URL.revokeObjectURL(lastObjUrl);
+  lastObjUrl=URL.createObjectURL(blob);
+  $('last-img').src=lastObjUrl;$('last').classList.remove('hidden');
+  $('last-info').textContent=folder==='Sin leer'?'Sin leer':'Habitación '+folder;
+  counters();pump();
+}
+function afterCapture(q){cooldownUntil=Date.now()+500;needLeave=true;lastQuad=q||null;stableFrames=0;}
 
+async function processTicket(frame,q){
+  const t0=performance.now();
+  const votes=new Map();
+  let firstGray=null;
+  for(let i=0;i<3;i++){
+    let f=frame,qq=q;
+    if(i>0){f=grabFrame();qq=f&&detectQuad(f);if(!qq) break;}
+    const gray=prepareTicket(f,qq);
+    if(!firstGray) firstGray=gray;
+    const res=await readRoom(gray,i);
+    res.reads.forEach(r=>{
+      const e=votes.get(r)||{n:0,gray:res.gray};
+      e.n+=(res.verified?2:1);e.gray=res.gray;votes.set(r,e);
+    });
+    for(const [room,e] of votes){
+      if(e.n>=2){
+        $('room-big').innerHTML='<small>Habitación</small>'+room;
+        status('✓ Habitación '+room+' · guardando…','ok');
+        await enqueue(e.gray,room,'habitacion-'+room+'_'+stamp()+'.jpg',room);
+        console.log('ticket '+room+' en '+Math.round(performance.now()-t0)+' ms');
+        afterCapture(q);return;
+      }
+    }
+    if(i>=1&&votes.size===0) break;
+  }
+  // Sin consenso: no se pierde, va a «Sin leer»
+  let best=null;votes.forEach((e,r)=>{if(!best||e.n>best.n)best={room:r,...e};});
+  const name=best?'posible-'+best.room+'_'+stamp()+'.jpg':'sin-leer_'+stamp()+'.jpg';
+  $('room-big').innerHTML='<small>Habitación</small>?';
+  status('No pude leer la habitación con seguridad. Guardado en «Sin leer».','err');
+  errSound();if(navigator.vibrate)navigator.vibrate([80,60,80]);
+  await enqueue(best?best.gray:firstGray,'Sin leer',name,null);
+  afterCapture(q);
+}
+
+async function scanLoop(){
+  if(loopRunning) return;
+  loopRunning=true;
+  try{
+    while(scanning){
+      if(busy||Date.now()<cooldownUntil){await sleep(60);continue;}
+      if(!cvReady()||!worker){status('Cargando el detector de tickets…');await sleep(300);continue;}
+      const frame=grabFrame();
+      if(!frame){await sleep(100);continue;}
+      const q=detectQuad(frame);drawQuad(q,frame);
+      if(!q){
+        noQuadCount++;if(noQuadCount>=2) needLeave=false;
+        lastQuad=null;stableFrames=0;
+        if(!needLeave) status('Pasa el ticket completo frente a la cámara.');
+        await sleep(70);continue;
+      }
+      noQuadCount=0;
+      const move=lastQuad?Math.max(...q.map((p,i)=>Math.hypot(p.x-lastQuad[i].x,p.y-lastQuad[i].y))):1e9;
+      if(needLeave){
+        if(move>frame.width*0.08) needLeave=false; // el ticket se está moviendo: viene otro
+        lastQuad=q;status('Retira el ticket y pasa el siguiente.','ok');await sleep(70);continue;
+      }
+      lastQuad=q;
+      if(quadTilt(q)>15){stableFrames=0;status('Pon el ticket más recto (vertical).');await sleep(70);continue;}
+      stableFrames=move<frame.width*0.02?stableFrames+1:0;
+      if(stableFrames<1){await sleep(50);continue;}
+      busy=true;tick();flash();
+      status('Leyendo la habitación…');
+      try{await processTicket(frame,q);}
+      catch(err){status(err.message||'Hubo un problema. Sigue pasando el ticket.','err');errSound();afterCapture(q);}
+      finally{busy=false;}
+    }
+  }finally{loopRunning=false;}
+}
+
+/* ---------- Google Drive (cola en segundo plano, con reintentos) ---------- */
 async function driveFetch(url,opts={}){
   opts.headers=Object.assign({},opts.headers,{Authorization:'Bearer '+accessToken});
   const r=await fetch(url,opts);
-  if(r.status===401) throw new Error('La sesión de Google caducó. Recarga la página e inicia sesión otra vez.');
+  if(r.status===401){const e=new Error('auth');e.auth=true;throw e;}
   if(!r.ok) throw new Error('Drive respondió con un error ('+r.status+').');
   return r.json();
 }
-async function findFolder(name,parentId){
-  let q="name='"+name.replace(/'/g,"\\'")+"' and mimeType='application/vnd.google-apps.folder' and trashed=false";
-  if(parentId) q+=" and '"+parentId+"' in parents";
-  const data=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent(q)+'&fields=files(id,name)');
-  return data.files&&data.files[0]?data.files[0].id:null;
+const esc=s=>s.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+async function findFolder(name,parent){
+  let q="name='"+esc(name)+"' and mimeType='application/vnd.google-apps.folder' and trashed=false";
+  if(parent) q+=" and '"+parent+"' in parents";
+  const d=await driveFetch('https://www.googleapis.com/drive/v3/files?q='+encodeURIComponent(q)+'&fields=files(id)');
+  return d.files&&d.files[0]?d.files[0].id:null;
 }
-async function createFolder(name,parentId){
+async function createFolder(name,parent){
   const body={name,mimeType:'application/vnd.google-apps.folder'};
-  if(parentId) body.parents=[parentId];
-  const data=await driveFetch('https://www.googleapis.com/drive/v3/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  return data.id;
+  if(parent) body.parents=[parent];
+  return (await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).id;
 }
-async function ensureFolder(name,parentId){return (await findFolder(name,parentId))||(await createFolder(name,parentId));}
-async function saveToDrive(blob,room){
-  const ticketsId=await ensureFolder('Tickets',null);
-  const roomId=await ensureFolder(room,ticketsId);
-  const now=new Date(),pad=n=>String(n).padStart(2,'0');
-  const name='habitacion-'+room+'_'+now.getFullYear()+pad(now.getMonth()+1)+pad(now.getDate())+'-'+pad(now.getHours())+pad(now.getMinutes())+pad(now.getSeconds())+'.jpg';
+const fcache={};
+async function getFolder(name,parent){
+  const key=(parent||'root')+'/'+name,c=fcache[key];
+  if(c&&Date.now()-c.t<30000) return c.id;
+  let id=null;
+  if(!parent){id=await findFolder(name,'root')||await findFolder(name,null);}
+  else id=await findFolder(name,parent);
+  if(!id) id=await createFolder(name,parent);
+  fcache[key]={id,t:Date.now()};
+  return id;
+}
+async function driveUpload(blob,name,parent){
   const boundary='tickets'+Date.now();
-  const meta=JSON.stringify({name,parents:[roomId]});
+  const meta=JSON.stringify({name,parents:[parent]});
   const body=new Blob(['--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+meta+'\r\n','--'+boundary+'\r\nContent-Type: image/jpeg\r\n\r\n',blob,'\r\n--'+boundary+'--']);
-  await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+boundary},body});
+  return driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+boundary},body});
 }
+async function pump(){
+  if(uploading) return;
+  uploading=true;
+  try{
+    while(queue.length){
+      const j=queue[0];
+      try{
+        const root=await getFolder('Tickets',null);
+        const dir=await getFolder(j.folder,root);
+        await driveUpload(j.blob,j.name,dir);
+        queue.shift();
+        if(j.folder==='Sin leer') unreadCount++;else savedCount++;
+        counters();okSound();
+        if(!busy) status('✓ Guardado en Drive, en Tickets/'+j.folder+'/','ok');
+      }catch(e){
+        if(e.auth){
+          errSound();
+          status('La sesión de Google caducó. Pulsa «Reconectar con Google»: las fotos pendientes no se pierden.','err');
+          $('step-cam').classList.remove('hidden');$('btn-reauth').classList.remove('hidden');
+          return;
+        }
+        j.tries++;
+        if(j.tries>=5){
+          errSound();queue.shift();
+          status('No se pudo subir una foto ('+j.folder+'). '+e.message,'err');
+        }else await sleep(1200*j.tries);
+      }
+    }
+  }finally{uploading=false;counters();}
+}
+window.addEventListener('beforeunload',e=>{if(queue.length){e.preventDefault();e.returnValue='';}});
 </script>
 </body>
 </html>
