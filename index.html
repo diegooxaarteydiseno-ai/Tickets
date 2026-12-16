@@ -26,6 +26,13 @@
   .btn-ghost{background:transparent;color:var(--navy);border:1.5px solid #cfd4de;margin-top:10px}
   .hidden{display:none!important}
   .row{display:flex;gap:10px}.row .btn{margin-top:10px;padding:13px;font-size:15px}
+  #choice{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));max-width:740px;margin:0 auto;z-index:60;background:#fff;border:2px solid var(--gold);border-radius:16px;padding:12px;text-align:center;font-family:Helvetica,Arial,sans-serif;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+  .ch-title{font-size:15px;color:var(--navy);margin-bottom:8px;letter-spacing:.5px}
+  .ch-crop{width:100%;max-height:100px;object-fit:contain;object-position:left bottom;border:1px solid #e0e3ea;border-radius:8px;background:#fff;margin-bottom:10px}
+  .ch-row{display:flex;gap:10px}
+  .ch-opt{flex:1;min-height:64px;font-size:30px;font-weight:bold;border-radius:12px;border:2px solid var(--gold);background:var(--cream);color:var(--navy);font-family:Georgia,serif;letter-spacing:2px}
+  .ch-opt:active{transform:scale(.97)}
+  .ch-back{flex:.8;font-size:18px;letter-spacing:.5px;border-color:#cfd4de;background:#fff;color:var(--muted);font-family:Helvetica,Arial,sans-serif}
   #last{display:flex;align-items:center;gap:14px;justify-content:center;margin:4px 0 6px;font-family:Helvetica,Arial,sans-serif;font-size:13px;color:var(--muted)}
   #last img{height:120px;border:1px solid #cfd4de;border-radius:6px;background:#fff}
   .camwrap{position:relative;border-radius:16px;overflow:hidden;background:#000;border:2px solid var(--gold);margin-bottom:14px}
@@ -72,6 +79,7 @@
             <canvas id="overlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas><div class="frame"><span>Coloca el ticket dentro del marco</span></div>
           </div>
           <div id="room-big"><small>Habitación</small>—</div>
+          <div id="choice" class="hidden"></div>
           <div id="last" class="hidden"><img id="last-img" alt=""><div id="last-info"></div></div>
           <div class="row"><button class="btn btn-ghost" id="btn-switch">Cambiar cámara</button><button class="btn btn-ghost" id="btn-stop">Detener cámara</button></div>
         </div>
@@ -82,7 +90,7 @@
       <div id="saved"></div>
     </div>
   </div>
-  <div class="foot">Radisson Blu · Resort Lanzarote</div>
+  <div class="foot"><a href="gestor.html" style="color:inherit">Gestionar carpetas</a> · Radisson Blu · Resort Lanzarote</div>
 </div>
 <canvas id="canvas" class="hidden"></canvas>
 
@@ -93,7 +101,7 @@ const $=id=>document.getElementById(id);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let accessToken=null, tokenClient=null, stream=null, worker=null, digitWorker=null, ocrReady=null;
 let scanning=false, loopRunning=false, busy=false, cooldownUntil=0, needLeave=false, noQuadCount=0, lastQuad=null, stableFrames=0;
-let savedCount=0, unreadCount=0, lastFlip=false, curMode=null, lastObjUrl=null;
+let savedCount=0, lastFlip=false, curMode=null, lastObjUrl=null;
 let facing='user'; try{facing=localStorage.getItem('facing')||'user';}catch(e){}
 const queue=[];
 let uploading=false;
@@ -101,7 +109,6 @@ let uploading=false;
 function status(msg,cls){const s=$('status');s.textContent=msg||'';s.className=cls||'';}
 function counters(){
   let t='Guardados: '+savedCount;
-  if(unreadCount) t+=' · Sin leer: '+unreadCount;
   if(queue.length) t+=' · Subiendo: '+queue.length;
   $('saved').textContent=t;
 }
@@ -513,7 +520,7 @@ async function enqueue(gray,folder,name,room){
   if(lastObjUrl) URL.revokeObjectURL(lastObjUrl);
   lastObjUrl=URL.createObjectURL(blob);
   $('last-img').src=lastObjUrl;$('last').classList.remove('hidden');
-  $('last-info').textContent=folder==='Sin leer'?'Sin leer':'Habitación '+folder;
+  $('last-info').textContent='Habitación '+folder;
   counters();pump();
 }
 function afterCapture(q){cooldownUntil=Date.now()+500;needLeave=true;lastQuad=q||null;stableFrames=0;}
@@ -543,14 +550,46 @@ async function processTicket(frame,q){
     }
     if(i>=1&&votes.size===0) break;
   }
-  // Sin consenso: no se pierde, va a «Sin leer»
-  let best=null;votes.forEach((e,r)=>{if(!best||e.n>best.n)best={room:r,...e};});
-  const name=best?'posible-'+best.room+'_'+stamp()+'.jpg':'sin-leer_'+stamp()+'.jpg';
-  $('room-big').innerHTML='<small>Habitación</small>?';
-  status('No pude leer la habitación con seguridad. Guardado en «Sin leer».','err');
-  errSound();if(navigator.vibrate)navigator.vibrate([80,60,80]);
-  await enqueue(best?best.gray:firstGray,'Sin leer',name,null);
-  afterCapture(q);
+  // Sin consenso: el usuario elige entre las dudas o pulsa «Atrás»
+  const cands=[...votes.entries()].sort((x,y)=>y[1].n-x[1].n).slice(0,2);
+  if(!cands.length){
+    $('room-big').innerHTML='<small>Habitación</small>—';
+    status('No se leyó la habitación. Vuelve a pasar el ticket.','err');
+    errSound();if(navigator.vibrate)navigator.vibrate([80,60,80]);
+    cooldownUntil=Date.now()+400;needLeave=false;lastQuad=null;stableFrames=0;
+    return;
+  }
+  errSound();
+  const room=await askChoice(cands.map(c=>c[0]),cands[0][1].gray);
+  if(room){
+    const e=votes.get(room);
+    $('room-big').innerHTML='<small>Habitación</small>'+room;
+    status('✓ Habitación '+room+' · guardando…','ok');
+    await enqueue(e.gray,room,'habitacion-'+room+'_'+stamp()+'.jpg',room);
+    afterCapture(q);
+  }else{
+    $('room-big').innerHTML='<small>Habitación</small>—';
+    status('Descartado. Vuelve a pasar el ticket.');
+    cooldownUntil=Date.now()+400;needLeave=false;lastQuad=null;stableFrames=0;
+  }
+}
+// Dos (o una) opciones con la duda + «Atrás». Devuelve la habitación elegida o null.
+function askChoice(opts,gray){
+  return new Promise(resolve=>{
+    const box=$('choice');box.innerHTML='';
+    const t=document.createElement('div');t.className='ch-title';t.textContent='¿Qué habitación es?';box.appendChild(t);
+    // recorte de la parte baja del ticket para ver el número
+    const crop=document.createElement('canvas'),y0=Math.round(gray.height*0.62),h=gray.height-y0;
+    crop.width=gray.width;crop.height=h;crop.getContext('2d').drawImage(gray,0,y0,gray.width,h,0,0,gray.width,h);
+    crop.className='ch-crop';box.appendChild(crop);
+    const row=document.createElement('div');row.className='ch-row';
+    const done=v=>{box.classList.add('hidden');box.innerHTML='';resolve(v);};
+    opts.forEach(r=>{const b=document.createElement('button');b.className='ch-opt';b.textContent=r;b.onclick=()=>done(r);row.appendChild(b);});
+    const back=document.createElement('button');back.className='ch-opt ch-back';back.textContent='Atrás';back.onclick=()=>done(null);row.appendChild(back);
+    box.appendChild(row);
+    box.classList.remove('hidden');
+    status('Tengo una duda con el número. Elige la correcta.');
+  });
 }
 
 async function scanLoop(){
@@ -636,7 +675,7 @@ async function pump(){
         const dir=await getFolder(j.folder,root);
         await driveUpload(j.blob,j.name,dir);
         queue.shift();
-        if(j.folder==='Sin leer') unreadCount++;else savedCount++;
+        savedCount++;
         counters();okSound();
         if(!busy) status('✓ Guardado en Drive, en Tickets/'+j.folder+'/','ok');
       }catch(e){
