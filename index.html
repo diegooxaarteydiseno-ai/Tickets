@@ -140,10 +140,34 @@ function toBlackWhite(canvas){
   ctx.putImageData(img,0,0);
   return canvas;
 }
+
+function deskew(canvas){
+  const w=200,h=Math.round(200*canvas.height/canvas.width);
+  const t=document.createElement('canvas');t.width=w;t.height=h;
+  const tc=t.getContext('2d');tc.drawImage(canvas,0,0,w,h);
+  const d=tc.getImageData(0,0,w,h).data, pts=[];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){if(d[(y*w+x)*4]<128)pts.push([x-w/2,y-h/2]);}
+  if(pts.length<200) return canvas;
+  let best=0,bestScore=-1;
+  for(let a=-12;a<=12;a+=1){
+    const r=a*Math.PI/180,cs=Math.cos(r),sn=Math.sin(r),rows={};
+    for(const [x,y] of pts){const yy=Math.round(x*sn+y*cs);rows[yy]=(rows[yy]||0)+1;}
+    let score=0;for(const k in rows)score+=rows[k]*rows[k];
+    if(score>bestScore){bestScore=score;best=a;}
+  }
+  if(!best) return canvas;
+  const out=document.createElement('canvas');out.width=canvas.width;out.height=canvas.height;
+  const oc=out.getContext('2d');oc.fillStyle='#fff';oc.fillRect(0,0,out.width,out.height);
+  oc.translate(out.width/2,out.height/2);oc.rotate(-best*Math.PI/180);
+  oc.drawImage(canvas,-canvas.width/2,-canvas.height/2);
+  return out;
+}
 function findRoom(text){
   const t=text.replace(/[Oo]/g,'0');
   let m=t.match(/r[0o]om\D{0,12}(\d{3,4})/i) || t.match(/habitaci\w*\D{0,12}(\d{3,4})/i) || t.match(/room\D{0,4}(\d{3,4})/i);
-  return m?m[1]:null;
+  if(m) return m[1];
+  const nums=(t.match(/\b\d{3,4}\b/g)||[]).filter(n=>+n>=100&&+n<=2999&&+n!==2026);
+  return nums.length?nums[0]:null;
 }
 
 async function scanLoop(){
@@ -155,7 +179,7 @@ async function scanLoop(){
       const small=document.createElement('canvas');
       const scale=Math.min(1,800/canvas.width);
       small.width=canvas.width*scale; small.height=canvas.height*scale;
-      small.getContext('2d').drawImage(canvas,0,0,small.width,small.height);
+      small.getContext('2d').drawImage(canvas,0,0,small.width,small.height); toBlackWhite(small);
       const {data}=await worker.recognize(small);
       const room=findRoom(data.text||'');
       if(room){
@@ -164,7 +188,7 @@ async function scanLoop(){
         if(stableCount>=1){
           busy=true;
           status('Ticket de la habitación '+room+' detectado. Guardando…');
-          const bw=toBlackWhite(grabFrame());
+          const bw=deskew(toBlackWhite(grabFrame()));
           const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.9));
           await saveToDrive(blob,room);
           savedCount++;
