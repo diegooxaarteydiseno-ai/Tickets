@@ -125,7 +125,7 @@ function grabFrame(){
   else { sh=Math.round(sw/targetRatio); sy=Math.round((v.videoHeight-sh)/2); }
   c.width=sw; c.height=sh;
   const ctx=c.getContext('2d');
-  ctx.drawImage(v,sx,sy,sw,sh,0,0,sw,sh);
+  ctx.save();ctx.translate(sw,0);ctx.scale(-1,1);ctx.drawImage(v,sx,sy,sw,sh,0,0,sw,sh);ctx.restore();
   return c;
 }
 function toBlackWhite(canvas){
@@ -177,7 +177,7 @@ async function scanLoop(){
         } else status('Leyendo el ticket… manténlo quieto un momento.');
       } else {
         lastRoom=null;stableCount=0;
-        status('Cámara encendida. Pasa un ticket frente a la cámara.');
+        status('Buscando «Room»… leído: '+((data.text||'').replace(/\s+/g,' ').slice(0,60)||'nada'));
       }
     }catch(err){
       busy=false;
