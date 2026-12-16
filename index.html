@@ -162,15 +162,15 @@ function cropTicket(canvas){
   const col=new Array(w).fill(0),row=new Array(h).fill(0);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){
     const i=(y*w+x)*4,g=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2];
-    if(g>175){col[x]++;row[y]++;}
+    if(g>200){col[x]++;row[y]++;}
   }
   let x0=0,x1=w-1,y0=0,y1=h-1;
-  while(x0<w&&col[x0]<h*0.35)x0++;
-  while(x1>0&&col[x1]<h*0.35)x1--;
-  while(y0<h&&row[y0]<w*0.35)y0++;
-  while(y1>0&&row[y1]<w*0.35)y1--;
+  while(x0<w&&col[x0]<h*0.5)x0++;
+  while(x1>0&&col[x1]<h*0.5)x1--;
+  while(y0<h&&row[y0]<w*0.5)y0++;
+  while(y1>0&&row[y1]<w*0.5)y1--;
   if(x1-x0<w*0.3||y1-y0<h*0.3) return canvas;
-  const sx=canvas.width/w,sy=canvas.height/h,m=8;
+  const sx=canvas.width/w,sy=canvas.height/h,m=-Math.round(w*0.04);
   const cx=Math.max(0,(x0-m)*sx),cy=Math.max(0,(y0-m)*sy);
   const cw=Math.min(canvas.width-cx,(x1-x0+2*m)*sx),ch=Math.min(canvas.height-cy,(y1-y0+2*m)*sy);
   const out=document.createElement('canvas');out.width=cw;out.height=ch;
@@ -205,15 +205,15 @@ function toGray(canvas){
 let votes={},voteStart=0,pendingFrame=null;
 async function saveRoom(room){
   busy=true;
-  status('Guardando en la carpeta '+room+'…');
-  let bw=deskew(toGray(pendingFrame||cropTicket(grabFrame())));
-  if(bw.width!==720){const o=document.createElement('canvas');o.width=720;o.height=Math.round(720*bw.height/bw.width);o.getContext('2d').drawImage(bw,0,0,o.width,o.height);bw=o;}
+  $('room-big').innerHTML='<small>Habitación</small>'+room;status('Guardando en la carpeta '+room+'…');
+  let bw=deskew(toGray(cropTicket(pendingFrame||grabFrame())));
+  if(bw.width!==1080){const o=document.createElement('canvas');o.width=1080;o.height=Math.round(1080*bw.height/bw.width);o.getContext('2d').drawImage(bw,0,0,o.width,o.height);bw=o;}
   const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.95));
   await saveToDrive(blob,room);
   savedCount++;$('saved').textContent='Guardados en esta sesión: '+savedCount;
   status('✓ Guardado en Drive, en Tickets/'+room+'/ Retira el ticket y pasa el siguiente.','ok');
   cooldownUntil=Date.now()+3000;votes={};pendingFrame=null;
-  $('room-big').innerHTML='<small>Habitación</small>—';busy=false;
+  busy=false;
 }
 function askChoice(...opts){
   busy=true;
@@ -273,7 +273,7 @@ async function scanLoop(){
       }else data=(await worker.recognize(small)).data;
       const room=findRoom(data.text||'');
       if(room){
-        pendingFrame=canvas;
+        pendingFrame=grabFrame();
         $('room-big').innerHTML='<small>Habitación</small>'+room;
         flash();if(navigator.vibrate)navigator.vibrate(120);
         const alts=new Set([room]);
