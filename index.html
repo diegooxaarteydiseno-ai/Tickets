@@ -195,17 +195,7 @@ function validQuad(q,frame,small){
   if(h/w<1.15||h/w>2.8) return false;
   const area=w*h/(frame.width*frame.height);
   if(area<0.12||area>0.95) return false;
-  // Rechazar si hay dedos/mano dentro del recuadro (piel: tono cálido saturado)
-  const ctx=small.getContext('2d'),img=ctx.getImageData(0,0,small.width,small.height).data;
-  const sx=small.width/frame.width,sy=small.height/frame.height;
-  const inside=(x,y)=>{let c=false;for(let i=0,j=3;i<4;j=i++){const xi=q[i].x*sx,yi=q[i].y*sy,xj=q[j].x*sx,yj=q[j].y*sy;if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi))c=!c;}return c;};
-  let tot=0,skin=0;
-  for(let y=0;y<small.height;y+=4)for(let x=0;x<small.width;x+=4){
-    if(!inside(x,y))continue;tot++;
-    const i=(y*small.width+x)*4,r=img[i],g=img[i+1],b=img[i+2];
-    if(r>95&&g>40&&b>20&&r>g&&r>b&&(r-b)>25&&(r-g)>12)skin++;
-  }
-  return tot>0&&(skin/tot)<0.20;
+  return true;
 }
 function detectQuad(frame){
   if(!window.__cvReady||typeof cv==='undefined'||!cv.Mat) return null;
