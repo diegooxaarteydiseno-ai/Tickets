@@ -67,7 +67,7 @@
         <div id="cam-zone" class="hidden">
           <div class="camwrap">
             <video id="video" autoplay playsinline muted></video>
-            <div class="frame"><span>Coloca el ticket dentro del marco</span></div>
+            <canvas id="overlay" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas><div class="frame"><span>Coloca el ticket dentro del marco</span></div>
           </div>
           <div id="room-big"><small>Habitación</small>—</div>
           <button class="btn btn-ghost" id="btn-stop">Detener cámara</button>
@@ -137,6 +137,22 @@ function grabFrame(){
 }
 
 
+let audioCtx=null;
+function tick(){try{audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.frequency.value=1800;g.gain.setValueAtTime(0.25,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+0.09);o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+0.1);}catch(e){}}
+function drawQuad(q,frame){
+  const ov=$('overlay');if(!ov)return;
+  const wrap=ov.parentElement.getBoundingClientRect();
+  ov.width=wrap.width;ov.height=wrap.height;
+  const ctx=ov.getContext('2d');ctx.clearRect(0,0,ov.width,ov.height);
+  if(!q)return;
+  // video con object-fit:cover
+  const scale=Math.max(wrap.width/frame.width,wrap.height/frame.height);
+  const ox=(wrap.width-frame.width*scale)/2,oy=(wrap.height-frame.height*scale)/2;
+  ctx.beginPath();
+  q.forEach((pt,i)=>{const x=pt.x*scale+ox,y=pt.y*scale+oy;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+  ctx.closePath();ctx.strokeStyle='#7CFC00';ctx.lineWidth=4;ctx.stroke();
+  ctx.fillStyle='rgba(124,252,0,0.12)';ctx.fill();
+}
 function flash(){const f=document.createElement('div');f.style.cssText='position:fixed;inset:0;background:#fff;opacity:1;z-index:200;pointer-events:none;transition:opacity .35s';document.body.appendChild(f);requestAnimationFrame(()=>{f.style.opacity='0';setTimeout(()=>f.remove(),400);});}
 
 
@@ -209,7 +225,7 @@ function detectQuad(frame){
     hsv=new cv.Mat();cv.cvtColor(src,hsv,cv.COLOR_RGBA2RGB);cv.cvtColor(hsv,hsv,cv.COLOR_RGB2HSV);
     mask=new cv.Mat();
     const lo=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[0,0,170,0]);
-    const hi=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[180,70,255,255]);
+    const hi=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[180,60,255,255]);
     cv.inRange(hsv,lo,hi,mask);lo.delete();hi.delete();
     kernel=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(9,9));
     cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel);
@@ -272,7 +288,7 @@ async function scanLoop(){
     if(busy||Date.now()<cooldownUntil){await sleep(300);continue;}
     const frame=grabFrame();
     if(!frame){await sleep(300);continue;}
-    const q=detectQuad(frame);
+    const q=detectQuad(frame);drawQuad(q,frame);
     if(!q){lastQuad=null;stableFrames=0;status('Pasa el ticket completo frente a la cámara, sin dedos sobre el papel…');await sleep(200);continue;}
     if(lastQuad){
       const move=Math.max(...q.map((p,i)=>Math.hypot(p.x-lastQuad[i].x,p.y-lastQuad[i].y)));
@@ -281,7 +297,7 @@ async function scanLoop(){
     lastQuad=q;
     if(stableFrames<1){await sleep(120);continue;}
     // Ticket completo y quieto: foto instantánea con parpadeo
-    busy=true;
+    busy=true;tick();
     try{
       pendingWarp=warpTicket(frame,q);
       status('Leyendo la habitación…');
