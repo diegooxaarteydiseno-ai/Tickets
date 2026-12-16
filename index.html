@@ -205,10 +205,8 @@ function deskew(canvas){
 }
 function findRoom(text){
   const t=text.replace(/[Oo]/g,'0');
-  let m=t.match(/r[0o]om\D{0,12}(\d{3,4})/i) || t.match(/habitaci\w*\D{0,12}(\d{3,4})/i) || t.match(/room\D{0,4}(\d{3,4})/i);
-  if(m) return String(parseInt(m[1],10));
-  const nums=(t.match(/\b\d{3,4}\b/g)||[]).filter(n=>+n>=100&&+n<=2999&&+n!==2026);
-  return nums.length?nums[0]:null;
+  let m=t.match(/r[0o][0o]m\D{0,12}(\d{3,4})/i) || t.match(/habitaci\w*\D{0,12}(\d{3,4})/i);
+  return m?String(parseInt(m[1],10)):null;
 }
 
 async function scanLoop(){
@@ -218,15 +216,15 @@ async function scanLoop(){
     if(!canvas){ await sleep(600); continue; }
     try{
       const small=document.createElement('canvas');
-      const scale=Math.min(1,800/canvas.width);
+      const scale=Math.min(1.4,1200/canvas.width);
       small.width=canvas.width*scale; small.height=canvas.height*scale;
-      small.getContext('2d').drawImage(canvas,0,0,small.width,small.height); toBlackWhite(small);
+      small.getContext('2d').drawImage(canvas,0,0,small.width,small.height); adaptiveBW(small);
       const {data}=await worker.recognize(small);
       const room=findRoom(data.text||'');
       if(room){
         if(room===lastRoom) stableCount++; else {lastRoom=room;stableCount=1;}
         $('room-big').innerHTML='<small>Habitación</small>'+room;
-        if(stableCount>=1){
+        if(stableCount>=2){
           busy=true; flash(); if(navigator.vibrate)navigator.vibrate(120);
           status('Ticket de la habitación '+room+' detectado. Guardando…');
           const bw=deskew(adaptiveBW(cropTicket(grabFrame())));
