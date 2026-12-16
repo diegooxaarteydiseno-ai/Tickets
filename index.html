@@ -206,7 +206,7 @@ let votes={},voteStart=0,pendingFrame=null;
 async function saveRoom(room){
   busy=true;
   $('room-big').innerHTML='<small>Habitación</small>'+room;status('Guardando en la carpeta '+room+'…');
-  let bw=deskew(toGray(cropTicket(pendingFrame||grabFrame())));
+  let bw=cropTicket(deskew(toGray(cropTicket(pendingFrame||grabFrame()))));
   if(bw.width!==1080){const o=document.createElement('canvas');o.width=1080;o.height=Math.round(1080*bw.height/bw.width);o.getContext('2d').drawImage(bw,0,0,o.width,o.height);bw=o;}
   const blob=await new Promise(r=>bw.toBlob(r,'image/jpeg',0.95));
   await saveToDrive(blob,room);
@@ -237,7 +237,7 @@ function deskew(canvas){
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){if(d[(y*w+x)*4]<128)pts.push([x-w/2,y-h/2]);}
   if(pts.length<200) return canvas;
   let best=0,bestScore=-1;
-  for(let a=-12;a<=12;a+=1){
+  for(let a=-20;a<=20;a+=0.5){
     const r=a*Math.PI/180,cs=Math.cos(r),sn=Math.sin(r),rows={};
     for(const [x,y] of pts){const yy=Math.round(x*sn+y*cs);rows[yy]=(rows[yy]||0)+1;}
     let score=0;for(const k in rows)score+=rows[k]*rows[k];
