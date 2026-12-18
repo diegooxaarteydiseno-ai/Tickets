@@ -169,15 +169,15 @@ function readNumberNet(full,bb,zone,expectLen){
   const mh=Math.max(...runs.map(r=>r.h));runs=runs.filter(r=>r.h>=0.6*mh);
   if(runs.length>expectLen) runs=runs.slice(runs.length-expectLen); // el número es lo último de la línea
   if(runs.length!==expectLen) return null;
-  let digits='',conf=1;
+  let digits='',conf=1;const ps=[];
   for(const r of runs){
     const rw=r.b-r.a,col=new Uint8Array(rw*h);
     for(let y=0;y<h;y++)for(let x=0;x<rw;x++)col[y*rw+x]=a[y*w+r.a+x];
     const v=normDigit(col,rw,h);if(!v) return null;
     const p=digProbs(v);let bi=0;for(let i=1;i<10;i++)if(p[i]>p[bi])bi=i;
-    digits+=bi;if(p[bi]<conf)conf=p[bi];
+    digits+=bi;if(p[bi]<conf)conf=p[bi];ps.push(Array.from(p));
   }
-  return{digits,conf};
+  return{digits,conf,ps};
 }
 
 const $=id=>document.getElementById(id);
@@ -356,6 +356,57 @@ function quadTilt(q){
   return Math.min(a,180-a);
 }
 const smallCanvas=document.createElement('canvas');
+// Los tickets son largos y suelen salirse del encuadre por arriba/abajo: en vez de buscar 4 esquinas
+// se ajustan los dos bordes largos como rectas y los extremos se ponen perpendiculares a ellas.
+function edgeQuad(contour,W,H,scale){
+  const d=contour.data32S,n=d.length/2,L=new Map(),R=new Map();
+  for(let i=0;i<n;i++){
+    const x=d[i*2],y=d[i*2+1];
+    const l=L.get(y);if(l===undefined||x<l)L.set(y,x);
+    const r=R.get(y);if(r===undefined||x>r)R.set(y,x);
+  }
+  const ys=[...L.keys()].sort((a,b)=>a-b);
+  if(ys.length<40) return null;
+  const y0=ys[0],y1=ys[ys.length-1],m=Math.round((y1-y0)*0.04);
+  const pl=[],pr=[];
+  for(const y of ys){
+    if(y<y0+m||y>y1-m) continue;
+    if(L.get(y)>2) pl.push([L.get(y),y]);
+    if(R.get(y)<W-3) pr.push([R.get(y),y]);
+  }
+  const okL=pl.length>=ys.length*0.35,okR=pr.length>=ys.length*0.35;
+  if(!okL&&!okR) return null;
+  const fit=pts=>{ // Theil-Sen: x = a + b*y
+    const sl=[];const st=Math.max(1,Math.floor(pts.length/40));
+    for(let i=0;i<pts.length;i+=st)for(let j=i+st*3;j<pts.length;j+=st){sl.push((pts[j][0]-pts[i][0])/(pts[j][1]-pts[i][1]));}
+    sl.sort((a,b)=>a-b);const b=sl[sl.length>>1];
+    const ic=pts.map(p=>p[0]-b*p[1]).sort((a,b)=>a-b);
+    return{a:ic[ic.length>>1],b};
+  };
+  let fl,fr;
+  if(okL&&okR){fl=fit(pl);fr=fit(pr);}
+  else{ // un lado se sale del encuadre: se usa la inclinación del otro lado y el borde del fotograma
+    const f=okL?fit(pl):fit(pr),b=f.b;
+    if(Math.abs(b)>0.4) return null;
+    const ext=(okL?[...R.entries()]:[...L.entries()]).map(([y,x])=>x-b*y).sort((u,v)=>u-v);
+    const edge=okL?ext[Math.floor(ext.length*0.97)]:ext[Math.floor(ext.length*0.03)];
+    if(okL){fl=f;fr={a:edge,b};}else{fr=f;fl={a:edge,b};}
+  }
+  // dirección media de los lados (vector unitario hacia abajo) y su normal
+  const bm=(fl.b+fr.b)/2,len=Math.hypot(bm,1),dx=bm/len,dy=1/len;
+  if(Math.abs(fl.b-fr.b)>0.6||Math.abs(bm)>0.7) return null; // lados muy divergentes: no es un ticket plano
+  // extremos del contorno proyectados sobre la dirección de los lados
+  let tmin=1e9,tmax=-1e9;
+  for(let i=0;i<n;i++){const t=d[i*2]*dx+d[i*2+1]*dy;if(t<tmin)tmin=t;if(t>tmax)tmax=t;}
+  // intersección de la recta lateral x=a+b*y con t=dx*x+dy*y
+  const hit=(f,t)=>{const y=(t-dx*f.a)/(dx*f.b+dy);return{x:(f.a+f.b*y)/scale,y:y/scale};};
+  const out=[hit(fl,tmin),hit(fr,tmin),hit(fr,tmax),hit(fl,tmax)];
+  let rs=0,rn=0;
+  if(okL)pl.forEach(p=>{rs+=Math.abs(p[0]-(fl.a+fl.b*p[1]));rn++;});
+  if(okR)pr.forEach(p=>{rs+=Math.abs(p[0]-(fr.a+fr.b*p[1]));rn++;});
+  out.res=rs/Math.max(1,rn)/W;
+  return out;
+}
 // Fondo y papel pueden parecerse (mesa beige, luz cálida): se compara con el color del propio papel
 function detectQuad(frame){
   if(!cvReady()) return null;
@@ -379,6 +430,7 @@ function detectQuad(frame){
     kernel2=cv.getStructuringElement(cv.MORPH_RECT,new cv.Size(13,13));
     const imgArea=smallCanvas.width*smallCanvas.height;
     // Se prueba de más estricto a más flojo y se queda con la primera forma limpia (casi un rectángulo)
+    let bestC=null;
     for(const add of [6,12,20]){
       const sthr=Math.max(45,Math.min(95,sref+add));
       const lo=mk(new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[0,0,Math.max(vthr,0.82*v90),0]));
@@ -388,14 +440,24 @@ function detectQuad(frame){
       cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel);
       cv.morphologyEx(mask,mask,cv.MORPH_OPEN,kernel2);
       const contours=mk(new cv.MatVector()),hier=mk(new cv.Mat());
-      cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+      cv.findContours(mask,contours,hier,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_NONE);
       let best=null,bestArea=0;
       for(let i=0;i<contours.size();i++){const a=cv.contourArea(contours.get(i));if(a>bestArea){bestArea=a;best=contours.get(i);}}
       if(!best||bestArea<0.06*imgArea) continue;
       const hull=mk(new cv.Mat());cv.convexHull(best,hull);
-      if(bestArea/Math.max(1,cv.contourArea(hull))<0.86) continue; // forma irregular: no es un ticket
+      const solid=bestArea/Math.max(1,cv.contourArea(hull));
+      if(solid<0.72) continue; // forma muy irregular: no es un ticket
       const peri=cv.arcLength(hull,true);
-      let pts=null;
+      let pts=edgeQuad(best,smallCanvas.width,smallCanvas.height,scale);
+      if(pts){
+        const oq=orderPts(pts);
+        if(validQuad(oq,frame)){
+          const score=solid-pts.res*6;
+          if(!bestC||score>bestC.score) bestC={q:insetQuad(oq,0.99),score};
+        }
+        pts=null;
+      }
+      if(solid<0.86) continue;
       for(const eps of [0.01,0.015,0.02,0.025,0.03,0.04,0.05]){
         const approx=mk(new cv.Mat());cv.approxPolyDP(hull,approx,eps*peri,true);
         if(approx.rows===4){pts=[];for(let i=0;i<4;i++)pts.push({x:approx.data32S[i*2]/scale,y:approx.data32S[i*2+1]/scale});break;}
@@ -403,8 +465,10 @@ function detectQuad(frame){
       if(!pts){const rect=cv.minAreaRect(best);pts=cv.RotatedRect.points(rect).map(p=>({x:p.x/scale,y:p.y/scale}));}
       const oq=orderPts(pts);
       if(!validQuad(oq,frame)) continue;
+      if(bestC) break;
       return insetQuad(oq,0.985);
     }
+    if(bestC) return bestC.q;
     return null;
   }catch(e){return null;}
   finally{[src,hsv,kernel,kernel2].concat(tmp).forEach(m=>{try{m&&m.delete()}catch(e){}});}
@@ -469,7 +533,10 @@ function deskew(canvas){
     let sc=0;for(let i=0;i<bins.length;i++)sc+=bins[i]*bins[i];return sc;
   };
   const base=score(0);let best=0,bs=base;
-  for(let deg=-8;deg<=8;deg+=0.5){const a=deg*Math.PI/180,s=score(a);if(s>bs){bs=s;best=a;}}
+  let bd=0;
+  for(let deg=-20;deg<=20;deg+=1){const a=deg*Math.PI/180,s=score(a);if(s>bs){bs=s;best=a;bd=deg;}}
+  for(let deg=bd-1;deg<=bd+1;deg+=0.25){const a=deg*Math.PI/180,s=score(a);if(s>bs){bs=s;best=a;}}
+  window.__ds={deg:best*180/Math.PI,r:bs/base};
   if(Math.abs(best)<0.4*Math.PI/180||bs<base*1.03) return canvas;
   const out=document.createElement('canvas');out.width=canvas.width;out.height=canvas.height;
   const o=out.getContext('2d');o.fillStyle='#fff';o.fillRect(0,0,out.width,out.height);
@@ -525,7 +592,7 @@ function removeFingers(canvas){
 function toGrayContrast(canvas){
   const ctx=canvas.getContext('2d'),img=ctx.getImageData(0,0,canvas.width,canvas.height),d=img.data;
   const hist=new Array(256).fill(0);
-  for(let i=0;i<d.length;i+=4){const g=Math.round(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]);d[i]=g;hist[g]++;}
+  for(let i=0;i<d.length;i+=4){const lum=0.299*d[i]+0.587*d[i+1]+0.114*d[i+2],g=Math.round(Math.min(lum,0.7*d[i]+0.3*d[i+1]));d[i]=g;hist[g]++;} // el canal rojo realza la firma azul
   const total=canvas.width*canvas.height;let acc=0,lo=0,hi=255;
   for(let g=0;g<256;g++){acc+=hist[g];if(acc>total*0.01){lo=g;break;}}
   acc=0;for(let g=255;g>=0;g--){acc+=hist[g];if(acc>total*0.45){hi=g;break;}}
@@ -547,6 +614,12 @@ function rotate180(c){
   const o=document.createElement('canvas');o.width=c.width;o.height=c.height;
   const x=o.getContext('2d');x.translate(o.width,o.height);x.rotate(Math.PI);x.drawImage(c,0,0);return o;
 }
+// Plan B si la forma del ticket salió rara (pila de tickets, inclinado): recuadro recto + enderezado por el texto
+function bboxQuad(q,frame){
+  const xs=q.map(p=>p.x),ys=q.map(p=>p.y);
+  const x0=Math.max(0,Math.min(...xs)),x1=Math.min(frame.width-1,Math.max(...xs)),y0=Math.max(0,Math.min(...ys)),y1=Math.min(frame.height-1,Math.max(...ys));
+  return[{x:x0,y:y0},{x:x1,y:y0},{x:x1,y:y1},{x:x0,y:y1}];
+}
 function prepareTicket(frame,q){
   let w=warpTicket(frame,q);
   w=deskew(w);
@@ -567,6 +640,7 @@ function cleanDigits(tok){
 }
 function validRoom(digits){
   if(!digits||digits.length<3||digits.length>4) return null;
+  if(digits.length===4&&digits[0]!=='0') digits='0'+digits.slice(1); // las habitaciones son 0xxx: una cifra inicial rara es ruido
   const n=parseInt(digits,10);
   return n>=100&&n<=9999?String(n):null;
 }
@@ -577,6 +651,7 @@ function getWords(data){
   return out;
 }
 const ROOMRE=/^\W*R[O0Q]{2}M\W*$/i, MERGED=/^\W*R[O0Q]{2}M[\s:.\-]*([0-9OQILSBZ|]{3,4})\W*$/i;
+const ACCRE=/^\W*A[C0OQ]{1,2}[C0OQ]?[O0Q]?UNT\W*$/i, ACCMERGED=/^\W*A[C0OQ]{1,2}[C0OQ]?[O0Q]?UNT[\s\-]*([0-9OQILSBZ|]{4})\W*$/i;
 function parseRoom(data){
   const words=getWords(data).filter(w=>w&&w.text&&w.bbox);
   for(let i=0;i<words.length;i++){
@@ -584,7 +659,7 @@ function parseRoom(data){
     const mm=t.match(MERGED);
     if(mm){
       const dg=cleanDigits(mm[1]),room=validRoom(dg);
-      if(room){const b=words[i].bbox,cut=b.x0+(b.x1-b.x0)*0.42;return{room,len:dg.length,bbox:{x0:cut,y0:b.y0,x1:b.x1,y1:b.y1}};}
+      if(room){const b=words[i].bbox,cut=b.x0+(b.x1-b.x0)*0.42;return{room,len:dg.length,digits:dg,bbox:{x0:cut,y0:b.y0,x1:b.x1,y1:b.y1}};}
     }
     if(ROOMRE.test(t)){
       const hb=words[i].bbox,hh=hb.y1-hb.y0;
@@ -593,11 +668,30 @@ function parseRoom(data){
         if(Math.abs((nb.y0+nb.y1)/2-(hb.y0+hb.y1)/2)>hh*1.2) continue;
         const tok=words[j].text.replace(/[^0-9A-Za-z|]/g,'');
         const dg=cleanDigits(tok),room=validRoom(dg);
-        if(room) return{room,len:dg.length,bbox:nb};
+        if(room) return{room,len:dg.length,digits:dg,bbox:nb};
       }
     }
   }
-  const T=(data.text||'').toUpperCase(),re=/R[O0Q]{2}M[^A-Z0-9|]{0,5}([0-9OQILSBZ|]{3,4})(?![0-9A-Z|])/g;
+  // Magma Bar y otros: «ACCOUNT 0265» (número de 4 cifras pegado, sin puntos ni comas)
+  for(let i=0;i<words.length;i++){
+    const t=words[i].text.trim();
+    const mm=t.match(ACCMERGED);
+    if(mm){
+      const dg=cleanDigits(mm[1]),room=validRoom(dg);
+      if(room){const b=words[i].bbox,cut=b.x0+(b.x1-b.x0)*0.55;return{room,len:dg.length,digits:dg,bbox:{x0:cut,y0:b.y0,x1:b.x1,y1:b.y1}};}
+    }
+    if(ACCRE.test(t)){
+      const hb=words[i].bbox,hh=hb.y1-hb.y0;
+      for(let j=i+1;j<=i+2&&j<words.length;j++){
+        const nb=words[j].bbox,raw=words[j].text.trim();
+        if(Math.abs((nb.y0+nb.y1)/2-(hb.y0+hb.y1)/2)>hh*1.2) continue;
+        if(!/^[0-9OQILSBZ|]{4}$/i.test(raw)) continue;
+        const dg=cleanDigits(raw),room=validRoom(dg);
+        if(room) return{room,len:dg.length,digits:dg,bbox:nb};
+      }
+    }
+  }
+  const T=(data.text||'').toUpperCase(),re=/(?:R[O0Q]{2}M|ACC[O0]UNT)[^A-Z0-9|.,]{0,5}([0-9OQILSBZ|]{3,4})(?![0-9A-Z|.,])/g;
   let m;
   while((m=re.exec(T))){const room=validRoom(cleanDigits(m[1]));if(room) return{room,bbox:null};}
   return null;
@@ -626,7 +720,22 @@ async function readRoom(gray,attempt){
         const mr=m&&validRoom(m.digits);
         if(mr){
           if(mr===hit.room) verified=true;
-          else{conflict=true;reads.unshift(mr);} // dos lectores no coinciden: se preguntará
+          else{ // dos lectores no coinciden: se preguntará, ofreciendo las combinaciones más probables
+            conflict=true;
+            const tdg=hit.digits||'',td=tdg.length===m.digits.length?tdg:'';
+            let combos=[''],sc=[0];
+            m.ps.forEach((p,pos)=>{
+              const opts=[];for(let d=0;d<10;d++)if(p[d]>=0.06)opts.push(d);
+              if(td&&!opts.includes(+td[pos]))opts.push(+td[pos]);
+              const nc=[],ns=[];
+              combos.forEach((c,ci)=>opts.forEach(d=>{nc.push(c+d);ns.push(sc[ci]+Math.log(p[d]+0.02)+(td&&+td[pos]===d?1.2:0));}));
+              combos=nc;sc=ns;
+            });
+            const ranked=combos.map((c,i)=>[c,sc[i]]).sort((a,b)=>b[1]-a[1]).map(x=>validRoom(x[0])).filter((x,i,arr)=>x&&arr.indexOf(x)===i).slice(0,3);
+            reads.length=0;ranked.forEach(x=>reads.push(x));
+            if(!reads.includes(mr)) reads.unshift(mr);
+            if(!reads.includes(hit.room)) reads.push(hit.room);
+          }
         }
       }
       return{reads,verified,conflict,gray:g};
@@ -656,7 +765,7 @@ async function processTicket(frame,q){
   for(let i=0;i<2;i++){
     let f=frame,qq=q;
     if(i>0){f=grabFrame();qq=f&&detectQuad(f);if(!qq||!fitsGuide(qq,guideRect(f))) break;}
-    const gray=prepareTicket(f,qq);
+    const gray=prepareTicket(f,(tryNo%2===1||i===1)&&window.__plainB!==false?bboxQuad(qq,f):qq);
     window.__lastGray=gray;window.__lk=looksLikeTicket(gray);
     if(!window.__lk) return 'retry';
     const res=await readRoom(gray,tryNo*2+i);
@@ -679,7 +788,7 @@ async function processTicket(frame,q){
     if(i>=1&&votes.size===0) break;
   }
   // Con duda: primero se reintenta una vez; si sigue, el usuario elige o pulsa «Atrás»
-  const cands=[...votes.entries()].sort((x,y)=>y[1].n-x[1].n).slice(0,2);
+  const cands=[...votes.entries()].sort((x,y)=>y[1].n-x[1].n).slice(0,conflict?3:2);
   if(!cands.length||false) return 'retry';
   tick();flash();errSound();
   const room=await askChoice(cands.map(c=>c[0]),cands[0][1].gray);
