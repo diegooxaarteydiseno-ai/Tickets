@@ -644,6 +644,9 @@ function validRoom(digits){
   const n=parseInt(digits,10);
   return n>=100&&n<=9999?String(n):null;
 }
+// Habitaciones que existen (leídas del Excel). Sirve para descartar lecturas imposibles (p. ej. 388).
+const ROOM_RANGES=[[11,14],[21,26],[31,36],[41,47],[169,183],[235,249],[251,275],[330,333],[335,347],[351,373],[413,416],[418,439],[450,472],[501,531],[601,629]];
+function isRoom(r){const n=+r;return ROOM_RANGES.some(a=>n>=a[0]&&n<=a[1]);}
 function getWords(data){
   if(data.words&&data.words.length) return data.words;
   const out=[];
@@ -738,6 +741,12 @@ async function readRoom(gray,attempt){
           }
         }
       }
+      // Con la lista real: se descartan los números que no existen
+      const ok=reads.filter(isRoom);
+      if(ok.length){
+        reads.length=0;ok.forEach(x=>reads.push(x));
+        if(ok.length===1){conflict=false;verified=true;}
+      }else conflict=true; // ninguna existe: se pregunta en vez de archivar mal
       return{reads,verified,conflict,gray:g};
     }
   }
