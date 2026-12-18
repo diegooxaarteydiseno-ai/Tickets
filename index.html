@@ -38,7 +38,7 @@
   #last img{height:120px;border:1px solid #cfd4de;border-radius:6px;background:#fff}
   .camwrap{position:relative;border-radius:16px;overflow:hidden;background:#000;border:2px solid var(--gold);margin-bottom:14px}
   video{width:100%;display:block;aspect-ratio:16/10;object-fit:cover;max-height:66vh}
-  .frame{position:absolute;inset:6% 22%;border:2px dashed rgba(230,207,154,.9);border-radius:14px;pointer-events:none}
+  .frame{position:absolute;inset:6% 14%;border:2px dashed rgba(230,207,154,.9);border-radius:14px;pointer-events:none}
   .frame span{position:absolute;left:50%;bottom:-30px;transform:translateX(-50%);background:rgba(14,34,64,.85);color:#fff;font-family:Helvetica,Arial,sans-serif;font-size:12.5px;padding:5px 12px;border-radius:20px;white-space:nowrap}
   #room-big{text-align:center;font-size:44px;color:var(--navy);letter-spacing:6px;min-height:54px}
   #room-big small{display:block;font-size:12px;letter-spacing:3px;text-transform:uppercase;color:var(--muted);font-family:Helvetica,Arial,sans-serif}
@@ -54,7 +54,7 @@
     .body{padding:14px 20px}
     h1,.sub{display:none}
     .camwrap{max-width:760px;margin:0 auto 10px}
-    .frame{inset:3% 36%}
+    .frame{inset:3% 29%}
   }
 </style>
 </head>
@@ -680,7 +680,7 @@ async function processTicket(frame,q){
   }
   // Con duda: primero se reintenta una vez; si sigue, el usuario elige o pulsa «Atrás»
   const cands=[...votes.entries()].sort((x,y)=>y[1].n-x[1].n).slice(0,2);
-  if(!cands.length||(tryNo<1&&!conflict)) return 'retry';
+  if(!cands.length||false) return 'retry';
   tick();flash();errSound();
   const room=await askChoice(cands.map(c=>c[0]),cands[0][1].gray);
   if(room){
@@ -714,7 +714,7 @@ function askChoice(opts,gray){
   });
 }
 
-const HOLD_MS=700; // el ticket debe estar quieto y bien encuadrado este tiempo antes de leer
+const HOLD_MS=200; // el ticket debe estar quieto y bien encuadrado este tiempo antes de leer
 async function scanLoop(){
   if(loopRunning) return;
   loopRunning=true;
@@ -730,22 +730,22 @@ async function scanLoop(){
         noQuadCount++;if(noQuadCount>=2){needLeave=false;failSince=0;tryNo=0;}
         lastQuad=null;stableSince=0;
         if(!needLeave) status('Pasa el ticket completo frente a la cámara.');
-        await sleep(70);continue;
+        await sleep(35);continue;
       }
       noQuadCount=0;
       const move=lastQuad?Math.max(...q.map((p,i)=>Math.hypot(p.x-lastQuad[i].x,p.y-lastQuad[i].y))):1e9;
-      const fits=fitsGuide(q,g),straight=quadTilt(q)<=15;
+      const fits=fitsGuide(q,g),straight=quadTilt(q)<=32;
       drawQuad(q,frame,fits&&straight&&!needLeave);
       if(needLeave){
         if(move>frame.width*0.08) needLeave=false; // el ticket se está moviendo: viene otro
-        lastQuad=q;status('Retira el ticket y pasa el siguiente.','ok');await sleep(70);continue;
+        lastQuad=q;status('Retira el ticket y pasa el siguiente.','ok');await sleep(35);continue;
       }
       lastQuad=q;
-      if(!fits){stableSince=0;status('Encaja el ticket dentro del marco.');await sleep(70);continue;}
-      if(!straight){stableSince=0;status('Pon el ticket más recto (vertical).');await sleep(70);continue;}
-      if(move>frame.width*0.02){stableSince=0;status('Mantén el ticket quieto…');await sleep(50);continue;}
+      if(!fits){stableSince=0;status('Encaja el ticket dentro del marco.');await sleep(35);continue;}
+      if(!straight){stableSince=0;status('Pon el ticket más recto (vertical).');await sleep(35);continue;}
+      if(move>frame.width*0.035){stableSince=0;status('Mantén el ticket quieto…');await sleep(30);continue;}
       if(!stableSince) stableSince=Date.now();
-      if(Date.now()-stableSince<HOLD_MS){status('Mantén el ticket quieto…');await sleep(50);continue;}
+      if(Date.now()-stableSince<HOLD_MS){status('Mantén el ticket quieto…');await sleep(30);continue;}
       busy=true;
       status('Leyendo la habitación…');
       let r='retry';
@@ -755,12 +755,12 @@ async function scanLoop(){
       if(r==='retry'){
         // no se leyó: se sigue intentando sin disparar sonido ni flash
         tryNo++;if(!failSince) failSince=Date.now();
-        if(Date.now()-failSince>8000){
+        if(Date.now()-failSince>3500){
           status('No se leyó la habitación. Retira el ticket y vuelve a pasarlo.','err');
           errSound();if(navigator.vibrate)navigator.vibrate([80,60,80]);
           $('room-big').innerHTML='<small>Habitación</small>—';
           needLeave=true;failSince=0;tryNo=0;stableSince=0;
-        }else{status('Leyendo… mantén el ticket quieto y recto.');cooldownUntil=Date.now()+150;}
+        }else{status('Leyendo… mantén el ticket quieto y recto.');cooldownUntil=Date.now()+40;}
       }else{tryNo=0;failSince=0;stableSince=0;}
     }
   }finally{loopRunning=false;}
